@@ -1,0 +1,22 @@
+name: release
+
+# Builds lyricom.exe and attaches it to a GitHub release when a tag like v0.1.0 is pushed.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --release
+      - run: cargo build --release
+      - run: Compress-Archive -Path target/release/lyricom.exe, target/release/lyricom-cli.exe, README.md, LICENSE -DestinationPath lyricom-windows.zip
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: lyricom-windows.zip

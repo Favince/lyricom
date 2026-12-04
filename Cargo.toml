@@ -1,0 +1,46 @@
+[package]
+name = "lyricom"
+version = "0.1.0"
+edition = "2024"
+description = "Lyricom - turn song lyrics into cinematic typing videos"
+license = "MIT"
+readme = "README.md"
+build = "build.rs"
+
+[lib]
+name = "lyricom"
+path = "src/lib.rs"
+
+[[bin]]
+name = "lyricom"
+path = "src/main.rs"
+
+[[bin]]
+name = "lyricom-cli"
+path = "src/bin/lyricom-cli.rs"
+
+[dependencies]
+eframe = { version = "0.37", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "links", "glow", "wayland", "x11"] }
+egui_dock = "0.22"
+rfd = "0.18"
+rodio = { version = "0.20", default-features = false, features = ["wav"] }
+rayon = "1"
+regex = "1"
+tiny-skia = "0.11"
+ttf-parser = "0.25"
+ureq = { version = "2", features = ["json"] }
+url = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+
+[profile.dev]
+opt-level = 2
