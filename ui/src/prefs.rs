@@ -1,4 +1,4 @@
-//! Settings kept between runs in %APPDATA%\Lyricom\prefs.json.
+//! Settings kept between runs in prefs.json in the platform's data folder (%APPDATA%\Lyricom on Windows).
 
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -12,31 +12,30 @@ pub struct Prefs {
     pub recent: Vec<PathBuf>,
     /// Preview scale index (see `Quality`).
     pub quality: usize,
+    /// The settings file; None keeps settings for this run only.
+    path: Option<PathBuf>,
 }
 
-fn path() -> Option<PathBuf> {
-    Some(PathBuf::from(std::env::var_os("APPDATA")?).join("Lyricom").join("prefs.json"))
-}
-
-fn read() -> Value {
-    path().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_else(|| json!({}))
+fn read(path: Option<&Path>) -> Value {
+    path.and_then(|p| std::fs::read_to_string(p).ok()).and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_else(|| json!({}))
 }
 
 impl Prefs {
-    pub fn load() -> Prefs {
-        let v = read();
+    pub fn load(path: Option<PathBuf>) -> Prefs {
+        let v = read(path.as_deref());
         Prefs {
             watermark: v["watermark"].as_str().unwrap_or("").into(),
             file_name: v["file_name"].as_str().map(String::from),
             recent: v["recent"].as_array().map(|a| a.iter().filter_map(|x| x.as_str()).map(PathBuf::from).collect()).unwrap_or_default(),
             quality: v["preview_quality"].as_u64().unwrap_or(1).min(2) as usize,
+            path,
         }
     }
 
     /// Writes our keys and keeps any others already in the file.
     pub fn save(&self) {
-        let Some(p) = path() else { return };
-        let mut v = read();
+        let Some(p) = &self.path else { return };
+        let mut v = read(Some(p));
         if !v.is_object() {
             v = json!({});
         }

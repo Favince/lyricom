@@ -19,7 +19,8 @@ Thanks for helping. Lyricom is written in Rust, and new code should be Rust too.
 | `src/export.rs` | Rendering to files through ffmpeg, all formats |
 | `src/cover.rs` | Cover images and intro/outro cards |
 | `src/mcp.rs` | The MCP server behind `lyricom-cli mcp` |
-| `src/app/` | The desktop app (egui + egui_dock) |
+| `ui/` | `lyricom-ui`: editor state, logic and panels shared by desktop and Android, behind a `Platform` trait |
+| `ui/src/desktop/` | The desktop shell (egui_dock layout, menu bar, rfd dialogs); `ui/src/main.rs` is `lyricom.exe` |
 | `src/bin/lyricom-cli.rs` | The command line tool |
 | `tools/icongen/` | Regenerates `assets/icon/` |
 

@@ -1,12 +1,13 @@
 use crate::convert::INDENT;
-use crate::project::{CamMove, Effects, Hit, LineFx};
+use crate::overlay::{Content, Layer};
+use crate::project::{CamMove, Effects, Hit, LineFx, TextAnim};
 use crate::timeline::{Diag, Kind, Rgb, Timeline, color};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path as FsPath, PathBuf};
 use tiny_skia::{
-    Color, FillRule, GradientStop, Paint, Path, PathBuilder, PathSegment, Pattern, Pixmap, Point, RadialGradient, Rect, SpreadMode, Stroke,
-    Transform,
+    Color, FillRule, GradientStop, Paint, Path, PathBuilder, PathSegment, Pattern, Pixmap, PixmapPaint, Point, RadialGradient, Rect,
+    SpreadMode, Stroke, Transform,
 };
 
 pub const W: f32 = 1080.0;
@@ -33,6 +34,16 @@ const FADE_OUT_MS: f64 = 1200.0;
 const HIT_MS: f64 = 350.0;
 /// Decay time of the beat pulse.
 const BEAT_MS: f64 = 140.0;
+/// Decay time of the pulse effect.
+const PULSE_MS: f64 = 180.0;
+/// Text animators: pop length, wave period and how long a char keeps bobbing, scramble and fade-up lengths.
+const POP_MS: f64 = 260.0;
+const WAVE_PERIOD_MS: f64 = 650.0;
+const WAVE_MS: f64 = 1800.0;
+const SCRAMBLE_MS: f64 = 160.0;
+const FADE_UP_MS: f64 = 300.0;
+/// Glyphs a scrambling char flickers through.
+const SCRAMBLE: &[u8] = b"!<>-_/[]{}=+*^?#$%&@0123456789ABCDEFXZ";
 /// `Stepper::settle` runs the camera this long before a seek, in at most this many 60 fps steps.
 const SETTLE_MS: f64 = 2500.0;
 const SETTLE_STEPS: usize = 150;
@@ -165,6 +176,7 @@ pub struct Scene<'a> {
     pub beats: &'a [f64],
     pub media: &'a Media,
     pub photo_clips: Option<(&'a BTreeMap<usize, crate::project::PhotoClip>, f64)>,
+    pub layers: &'a [Layer],
 }
 
 impl Scene<'_> {
@@ -195,6 +207,87 @@ impl Scene<'_> {
             return 0.0;
         }
         self.fx.beat_pulse * (-(t - self.beats[i - 1]) / BEAT_MS).exp() as f32
+    }
+
+    /// The pulse effect, 0..pulse: up on each detected beat (or on the BPM grid when not locked to beats or
+    /// there are none), dying away before the next.
+    fn rhythm(&self, t: f64) -> f32 {
+        let fx = self.fx;
+        if fx.pulse <= 0.001 {
+            return 0.0;
+        }
+        let age = if fx.pulse_beats && !self.beats.is_empty() {
+            let i = self.beats.partition_point(|&b| b <= t);
+            if i == 0 {
+                return 0.0;
+            }
+            t - self.beats[i - 1]
+        } else {
+            t.max(0.0).rem_euclid(60_000.0 / fx.pulse_bpm.max(1.0) as f64)
+        };
+        fx.pulse * (-age / PULSE_MS).exp() as f32
+    }
+
+    fn anim_of(&self, line: usize) -> TextAnim {
+        self.lines.get(&line).and_then(|l| l.anim).unwrap_or(self.fx.text_anim)
+    }
+}
+
+/// Smooth noise in -1..1 along `x`, from `hash01` at whole numbers.
+fn smooth_noise(x: f64, salt: u32) -> f32 {
+    let i = x.floor();
+    let f = (x - i) as f32;
+    let i = i as i64 as usize;
+    let (a, b) = (hash01(i, salt), hash01(i.wrapping_add(1), salt));
+    (a + (b - a) * f * f * (3.0 - 2.0 * f)) * 2.0 - 1.0
+}
+
+/// Handheld camera offset at `t`: x and y in output pixels at scale 1, and roll in radians.
+/// Depends on `t` alone, so a frame looks the same however playback reached it.
+fn shake_at(fx: &Effects, t: f64) -> (f32, f32, f32) {
+    let u = t / 1000.0 * (0.5 + 7.5 * fx.shake_speed as f64);
+    let n = |salt| smooth_noise(u, salt) + 0.5 * smooth_noise(u * 2.3, salt + 7);
+    (n(61) * 30.0 * fx.shake, n(62) * 30.0 * fx.shake, n(63) * 0.02 * fx.shake)
+}
+
+/// How a char typed `age` ms ago looks under `anim`: (vertical offset, scale, opacity, glyph).
+/// `k` (its index in the text) and `t` seed the scramble.
+fn animate(anim: TextAnim, k: usize, c: char, age: f64, t: f64) -> (f32, f32, f32, char) {
+    let u = |ms: f64| (age / ms).clamp(0.0, 1.0) as f32;
+    match anim {
+        TextAnim::Typewriter => (0.0, 1.0, 1.0, c),
+        TextAnim::Pop => {
+            // ease-out-back: from nothing up to about 1.2x, settling at full size
+            const C: f32 = 2.6;
+            let x = u(POP_MS) - 1.0;
+            (0.0, 1.0 + (C + 1.0) * x * x * x + C * x * x, u(90.0), c)
+        }
+        TextAnim::Wave => {
+            let env = u(150.0) * (1.0 - ((age - WAVE_MS / 2.0) / (WAVE_MS / 2.0)).clamp(0.0, 1.0) as f32);
+            let phase = (age / WAVE_PERIOD_MS * std::f64::consts::TAU) as f32;
+            (-FS * 0.22 * phase.sin() * env, 1.0, 1.0, c)
+        }
+        TextAnim::Scramble if age < SCRAMBLE_MS => {
+            let slot = (t / 40.0) as usize;
+            let g = SCRAMBLE[(hash01(k.wrapping_mul(131) ^ slot, 91) * (SCRAMBLE.len() - 1) as f32) as usize];
+            (0.0, 1.0, 0.8, g as char)
+        }
+        TextAnim::Scramble => (0.0, 1.0, 1.0, c),
+        TextAnim::FadeUp => {
+            let e = 1.0 - (1.0 - u(FADE_UP_MS)).powi(3);
+            (FS * 0.5 * (1.0 - e), 1.0, e, c)
+        }
+    }
+}
+
+/// How long `anim` keeps changing a char after it is typed.
+fn anim_ms(anim: TextAnim) -> f64 {
+    match anim {
+        TextAnim::Typewriter => 0.0,
+        TextAnim::Pop => POP_MS,
+        TextAnim::Wave => WAVE_MS,
+        TextAnim::Scramble => SCRAMBLE_MS,
+        TextAnim::FadeUp => FADE_UP_MS,
     }
 }
 
@@ -282,6 +375,9 @@ const FONT_PATHS: &[&str] = &[
     "/System/Library/Fonts/Menlo.ttc",
     "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf",
     "/usr/share/fonts/TTF/DejaVuSansMono-Bold.ttf",
+    // Android
+    "/system/fonts/DroidSansMono.ttf",
+    "/system/fonts/CutiveMono.ttf",
 ];
 
 fn font_candidates() -> Vec<PathBuf> {
@@ -643,7 +739,7 @@ impl Stepper {
         // beat pulse and hits ride on top of the smoothed camera so they stay snappy
         let mut cam = self.cam;
         let pulse = scene.pulse(t);
-        let mut zk = 1.0 + 0.04 * pulse;
+        let mut zk = (1.0 + 0.04 * pulse) * (1.0 + 0.07 * scene.rhythm(t));
         if let Some(age) = scene.hit_age(t, Hit::ZoomPunch) {
             zk *= 1.0 + 0.16 * punch(age);
         }
@@ -659,6 +755,18 @@ impl Stepper {
             cam.ax += (hash01(slot, 11) - 0.5) * 68.0 * e;
             cam.ay += (hash01(slot, 12) - 0.5) * 68.0 * e;
             cam.rot += (hash01(slot, 13) - 0.5) * 0.07 * e;
+        }
+        // handheld shake adds its own speed (over a fixed 1/60 s, so it does not depend on dt) so the
+        // motion blur follows it
+        let (mut vx, mut vy) = (vx, vy);
+        if scene.fx.shake > 0.001 {
+            let (x, y, r) = shake_at(scene.fx, t);
+            let (x0, y0, _) = shake_at(scene.fx, t - 1000.0 / 60.0);
+            cam.ax += x;
+            cam.ay += y;
+            cam.rot += r;
+            vx -= x - x0;
+            vy -= y - y0;
         }
 
         FrameParams {
@@ -849,8 +957,73 @@ pub(crate) fn draw_chars(
     }
 }
 
+fn layer_shape(shape: &Content, x: f32, y: f32, radius: f32) -> Option<Path> {
+    let bounds = Rect::from_xywh(x - radius, y - radius, radius * 2.0, radius * 2.0)?;
+    match shape {
+        Content::Rectangle => Some(PathBuilder::from_rect(bounds)),
+        Content::Ellipse => PathBuilder::from_oval(bounds),
+        Content::Star | Content::Heart => {
+            let mut p = PathBuilder::new();
+            if matches!(shape, Content::Star) {
+                for i in 0..10 {
+                    let angle = (i as f32 / 10.0 - 0.25) * std::f32::consts::TAU;
+                    let r = radius * if i % 2 == 0 { 1.0 } else { 0.45 };
+                    let (px, py) = (x + r * angle.cos(), y + r * angle.sin());
+                    if i == 0 {
+                        p.move_to(px, py);
+                    } else {
+                        p.line_to(px, py);
+                    }
+                }
+            } else {
+                p.move_to(x, y + radius);
+                p.cubic_to(x - radius * 2.0, y - radius * 0.25, x - radius * 0.7, y - radius * 1.65, x, y - radius * 0.54);
+                p.cubic_to(x + radius * 0.7, y - radius * 1.65, x + radius * 2.0, y - radius * 0.25, x, y + radius);
+            }
+            p.close();
+            p.finish()
+        }
+        _ => None,
+    }
+}
+
+/// Chars `a..b` of the text as `anim` shows them at `t`; one transform per glyph, about its center.
+#[allow(clippy::too_many_arguments)]
+fn wchars_anim(
+    pix: &mut Pixmap,
+    font: &Font,
+    tl: &Timeline,
+    (a, b): (usize, usize),
+    x0: f32,
+    ymid: f32,
+    rgb: Rgb,
+    alpha: f32,
+    v: &View,
+    anim: TextAnim,
+    t: f64,
+) {
+    let base = FS * 0.35;
+    let half = font.cw * 0.5;
+    for k in a..b {
+        let c = tl.text[k];
+        if c == ' ' {
+            continue;
+        }
+        let (dy, sc, op, g) = animate(anim, k, c, t - tl.times[k], t);
+        if op <= 0.004 || sc <= 0.01 {
+            continue;
+        }
+        if let Some(path) = font.glyph(g) {
+            let (cx, cy) = (x0 + (k - a) as f32 * font.cw + half, ymid + dy);
+            let ts = v.at(cx, cy).pre_translate(cx, cy).pre_scale(sc, sc).pre_translate(-half, base);
+            pix.fill_path(path, &paint(rgb, alpha * op), FillRule::Winding, ts, None);
+        }
+    }
+}
+
 /// `current` lights up the line number like the editor does for the caret line.
-/// `paint_as` draws every run in that color instead of its syntax color.
+/// `paint_as` draws every run in that color instead of its syntax color. Chars typed less than
+/// `anim_ms` before `t` are drawn by the text animator.
 #[allow(clippy::too_many_arguments)]
 fn draw_line(
     pix: &mut Pixmap,
@@ -862,6 +1035,7 @@ fn draw_line(
     current: bool,
     paint_as: Option<Rgb>,
     v: &View,
+    (anim, t): (TextAnim, f64),
 ) {
     let y = idx as f32 * LH;
     let num: Vec<char> = format!("{:02}", idx + 1).chars().collect();
@@ -873,7 +1047,12 @@ fn draw_line(
         if b <= r.a {
             break;
         }
-        wchars(pix, font, &tl.text[r.a..b], gut + r.col as f32 * font.cw, y, 1.0, paint_as.unwrap_or(r.color), alpha, v);
+        let (x, rgb) = (gut + r.col as f32 * font.cw, paint_as.unwrap_or(r.color));
+        if t - tl.times[b - 1] < anim_ms(anim) {
+            wchars_anim(pix, font, tl, (r.a, b), x, y, rgb, alpha, v, anim, t);
+        } else {
+            wchars(pix, font, &tl.text[r.a..b], x, y, 1.0, rgb, alpha, v);
+        }
     }
 }
 
@@ -1007,6 +1186,9 @@ pub struct Surface {
     acc: Vec<u32>,
     rows: Rows,
     noise: Vec<i8>,
+    /// Glass refraction: (dx, dy, highlight) per grid node, and one row of them blended vertically.
+    grid: Vec<[f32; 3]>,
+    grid_row: Vec<[f32; 3]>,
 }
 
 impl Surface {
@@ -1038,6 +1220,8 @@ impl Surface {
             acc: Vec::new(),
             rows: Rows::default(),
             noise: noise_tile(),
+            grid: Vec::new(),
+            grid_row: Vec::new(),
         }
     }
 
@@ -1069,7 +1253,18 @@ impl Surface {
         }
 
         for i in 0..p.cur_line {
-            draw_line(&mut self.scene, font, tl, i, p.shown, line_alpha(i, p.cur_line, c.fin), false, scene.line_color(i), &view);
+            draw_line(
+                &mut self.scene,
+                font,
+                tl,
+                i,
+                p.shown,
+                line_alpha(i, p.cur_line, c.fin),
+                false,
+                scene.line_color(i),
+                &view,
+                (scene.anim_of(i), p.t),
+            );
         }
 
         if let Some((line, env)) = p.echo {
@@ -1084,12 +1279,24 @@ impl Surface {
                     0.0,
                 ));
                 let a = (1.0 - n / 6.0) * 0.4 * env;
-                draw_line(&mut self.scene, font, tl, line, p.shown, a, false, scene.line_color(line), &view.with_pre(pre));
+                draw_line(
+                    &mut self.scene,
+                    font,
+                    tl,
+                    line,
+                    p.shown,
+                    a,
+                    false,
+                    scene.line_color(line),
+                    &view.with_pre(pre),
+                    (scene.anim_of(line), p.t),
+                );
             }
         }
 
         let caret = (p.caret_x + 4.0, p.caret_y - FS * 0.55, cw * 0.55, FS * 1.1);
         let cur_color = scene.line_color(p.cur_line);
+        let cur_anim = (scene.anim_of(p.cur_line), p.t);
 
         // soft glow under the current line and cursor, blurred at quarter resolution
         let glow = fx.glow + p.pulse;
@@ -1097,7 +1304,7 @@ impl Surface {
             self.glow.fill(Color::TRANSPARENT);
             let gview = view.scaled(0.25);
             if has_line {
-                draw_line(&mut self.glow, font, tl, p.cur_line, p.shown, 1.0, false, cur_color, &gview);
+                draw_line(&mut self.glow, font, tl, p.cur_line, p.shown, 1.0, false, cur_color, &gview, cur_anim);
             }
             if p.caret_visible {
                 wfill(&mut self.glow, caret.0, caret.1, caret.2, caret.3, color::CARET, 1.0, &gview);
@@ -1133,7 +1340,7 @@ impl Surface {
         }
 
         if has_line {
-            draw_line(&mut self.scene, font, tl, p.cur_line, p.shown, 1.0, c.fin < 0.5, cur_color, &view);
+            draw_line(&mut self.scene, font, tl, p.cur_line, p.shown, 1.0, c.fin < 0.5, cur_color, &view, cur_anim);
         }
 
         if look.errors {
@@ -1193,6 +1400,7 @@ impl Surface {
         }
         self.post(scene, p);
         self.title_cards(font, tl, p, look);
+        self.layers(font, scene, p.t);
 
         if p.fade < 1.0 {
             let k = (p.fade.clamp(0.0, 1.0) * 256.0) as u16;
@@ -1201,6 +1409,44 @@ impl Surface {
             for px in self.frame.data_mut().as_chunks_mut::<4>().0 {
                 for c in &mut px[..n] {
                     *c = ((*c as u16 * k) >> 8) as u8;
+                }
+            }
+        }
+    }
+
+    fn layers(&mut self, font: &Font, scene: &Scene, t: f64) {
+        let video_start = scene.photo_clips.map_or(0.0, |(_, start)| start);
+        let second = (t - video_start) / 1000.0;
+        let ts = Transform::from_scale(self.s, self.s);
+        for layer in scene.layers {
+            let Some((y, size, alpha)) = layer.pose(second) else { continue };
+            let [r, g, b] = layer.color;
+            let (x, y, width) = (layer.x * W, y * H, size * W);
+            match &layer.content {
+                Content::Text(text) => {
+                    let max_cols = text.lines().map(|line| line.chars().count()).max().unwrap_or(1).max(1);
+                    let size = (width / (font.cw * max_cols as f32)).min(2.5);
+                    let top = y - (text.lines().count().saturating_sub(1)) as f32 * FS * size * 0.55;
+                    for (row, line) in text.lines().enumerate() {
+                        let chars: Vec<_> = line.chars().collect();
+                        let left = x - chars.len() as f32 * font.cw * size * 0.5;
+                        draw_chars(&mut self.frame, font, &chars, left, top + row as f32 * FS * size * 1.1, size, (r, g, b), alpha, ts);
+                    }
+                }
+                Content::Photo(index) => {
+                    let Some(photo) = scene.media.photo_indices.iter().position(|i| i == index).and_then(|i| scene.media.photos.get(i))
+                    else {
+                        continue;
+                    };
+                    let scale = width / photo.width() as f32;
+                    let height = photo.height() as f32 * scale;
+                    let pp = PixmapPaint { opacity: alpha, quality: tiny_skia::FilterQuality::Bilinear, ..PixmapPaint::default() };
+                    let transform = ts.pre_translate(x - width * 0.5, y - height * 0.5).pre_scale(scale, scale);
+                    self.frame.draw_pixmap(0, 0, photo.as_ref(), &pp, transform, None);
+                }
+                shape => {
+                    let Some(path) = layer_shape(shape, x, y, width * 0.5) else { continue };
+                    self.frame.fill_path(&path, &paint((r, g, b), alpha), FillRule::Winding, ts, None);
                 }
             }
         }
@@ -1225,12 +1471,21 @@ impl Surface {
     /// Whole-frame effects, deterministic for a given `p.t` so preview and export match.
     fn post(&mut self, scene: &Scene, p: &FrameParams) {
         let fx = scene.fx;
+        if fx.glass > 0.005 {
+            self.glass(fx.glass, p.t);
+        }
+        if fx.datamosh > 0.005 {
+            self.datamosh(fx.datamosh, p.t, (p.vx, p.vy));
+        }
         let bloom = fx.bloom + p.pulse * 0.6;
         let glow = bloom > 0.005 || fx.light_leak > 0.005;
         if glow {
             self.glow_layer(bloom, fx.light_leak, p.t);
         }
         self.finish(fx, glow, (p.t.max(0.0) * 60.0 / 1000.0) as u32);
+        if fx.vhs > 0.005 {
+            self.vhs(fx.vhs, p.t);
+        }
 
         // glitch: rare random bursts from the base amount, plus line-start hits
         let mut g = 0.0f32;
@@ -1254,6 +1509,218 @@ impl Surface {
                         *c = (*c as u32 + (((a - (*c as u32).min(a)) * k) >> 8)) as u8;
                     }
                 }
+            }
+        }
+
+        // the pulse brightens on the beat (it zooms in the stepper)
+        let e = scene.rhythm(p.t);
+        if e > 0.01 {
+            let (gain, lift) = ((e * 0.5 * 256.0) as u32, (e * 14.0) as u32);
+            let bright = |v: u32, a: u32| (v + ((v * gain) >> 8) + lift * a / 255).min(a) as u8;
+            let opaque: [u8; 256] = std::array::from_fn(|v| bright(v as u32, 255));
+            for px in self.frame.data_mut().as_chunks_mut::<4>().0 {
+                let a = px[3] as u32;
+                for c in &mut px[..3] {
+                    *c = if a == 255 { opaque[*c as usize] } else { bright(*c as u32, a) };
+                }
+            }
+        }
+    }
+
+    /// Refraction through rippled glass. A smooth height field (three drifting wave trains plus rings
+    /// spreading from above the centre) is evaluated on a coarse grid; its slope moves where each pixel
+    /// is read from, red a little further than blue, and lights the slopes facing the top left.
+    fn glass(&mut self, amount: f32, t: f64) {
+        // (direction, radians per px, radians per second, height)
+        const WAVES: [((f32, f32), f32, f32, f32); 3] =
+            [((0.8, 0.6), 0.011, 0.9, 1.0), ((-0.5, 0.866), 0.017, -1.3, 0.6), ((0.1, -0.995), 0.007, 0.5, 0.8)];
+        let (w, h) = (self.frame.width() as usize, self.frame.height() as usize);
+        let s = self.s;
+        let tf = (t.max(0.0) / 1000.0) as f32;
+        let cell = ((12.0 * s).round() as usize).max(2);
+        let (gw, gh) = (w / cell + 2, h / cell + 2);
+        // slope to displacement in output pixels
+        let push = 1100.0 * amount * s;
+        self.grid.clear();
+        for j in 0..gh {
+            for i in 0..gw {
+                let (x, y) = ((i * cell) as f32 / s, (j * cell) as f32 / s);
+                let (mut gx, mut gy) = (0.0f32, 0.0f32);
+                for ((dx, dy), f, speed, a) in WAVES {
+                    let c = a * f * ((dx * x + dy * y) * f + tf * speed).cos();
+                    gx += c * dx;
+                    gy += c * dy;
+                }
+                let (rx, ry) = (x - W * 0.5, y - H * 0.38);
+                let r = rx.hypot(ry).max(1.0);
+                let c = 0.9 * 0.02 * (r * 0.02 - tf * 2.0).cos();
+                gx += c * rx / r;
+                gy += c * ry / r;
+                let lit = ((-0.6 * gx - 0.8 * gy) / 0.03).clamp(0.0, 1.0);
+                self.grid.push([gx * push, gy * push, lit * lit * 70.0 * amount]);
+            }
+        }
+        // the scene layer is not needed once composed, so its buffer holds the unrefracted frame
+        let src = self.scene.data_mut();
+        src.copy_from_slice(self.frame.data());
+        let src = src.as_chunks::<4>().0;
+        let frame = self.frame.data_mut().as_chunks_mut::<4>().0;
+        let row = &mut self.grid_row;
+        row.resize(gw, [0.0; 3]);
+        let cf = cell as f32;
+        let (xmax, ymax) = (w as i32 - 1, h as i32 - 1);
+        for y in 0..h {
+            let (j, fy) = (y / cell, (y % cell) as f32 / cf);
+            for (i, v) in row.iter_mut().enumerate() {
+                let (a, b) = (self.grid[j * gw + i], self.grid[(j + 1) * gw + i]);
+                *v = [a[0] + (b[0] - a[0]) * fy, a[1] + (b[1] - a[1]) * fy, a[2] + (b[2] - a[2]) * fy];
+            }
+            let line = &mut frame[y * w..(y + 1) * w];
+            for (i, pair) in row.windows(2).enumerate() {
+                // stepped across the cell in 16.16 fixed point
+                let fix = |v: f32| (v * 65536.0) as i32;
+                let (a, b) = (pair[0], pair[1]);
+                let step = [fix((b[0] - a[0]) / cf), fix((b[1] - a[1]) / cf), fix((b[2] - a[2]) / cf)];
+                let mut v = [fix(a[0]), fix(a[1]), fix(a[2])];
+                let x0 = i * cell;
+                for (k, px) in line[x0..(x0 + cell).min(w)].iter_mut().enumerate() {
+                    let x = x0 + k;
+                    let o = (y as i32 + ((v[1] + 32768) >> 16)).clamp(0, ymax) as usize * w;
+                    let at = |d: i32| &src[o + (x as i32 + ((d + 32768) >> 16)).clamp(0, xmax) as usize];
+                    let g = at(v[0]);
+                    let alpha = g[3] as i32;
+                    let lit = ((v[2] >> 8) * alpha) >> 16;
+                    // red bends a little more than green, blue a little less
+                    px[0] = (at(v[0] + (v[0] >> 3))[0] as i32 + lit).min(alpha) as u8;
+                    px[1] = (g[1] as i32 + lit).min(alpha) as u8;
+                    px[2] = (at(v[0] - (v[0] >> 3))[2] as i32 + lit).min(alpha) as u8;
+                    px[3] = alpha as u8;
+                    for c in 0..3 {
+                        v[c] += step[c];
+                    }
+                }
+            }
+        }
+    }
+
+    /// Datamosh. A real one keeps moving old pixels with the motion vectors of later frames, but frames are
+    /// drawn out of order on many threads, so there is no previous frame to reuse (and rendering one at
+    /// t - 1/60 for every frame would halve the export speed). Instead each group of pictures (`GOP_MS`)
+    /// picks blocks and motion vectors from hashes of its index, adds the camera's own velocity, and drags
+    /// those blocks along the vector, smearing further as the group ages until the next clean frame.
+    /// It depends only on t and the camera, so preview and export match.
+    fn datamosh(&mut self, amount: f32, t: f64, vel: (f32, f32)) {
+        const GOP_MS: f64 = 700.0;
+        let (w, h) = (self.frame.width() as usize, self.frame.height() as usize);
+        let s = self.s;
+        let t = t.max(0.0);
+        let gop = (t / GOP_MS) as usize;
+        let grow = ((t % GOP_MS) / GOP_MS).sqrt() as f32;
+        let bs = ((16.0 * s).round() as usize).max(4);
+        let (bw, bh) = (w.div_ceil(bs), h.div_ceil(bs));
+        let cover = amount * (0.2 + 0.4 * grow);
+        let reach = 110.0 * amount * s * (0.2 + 0.8 * grow);
+        let src = self.scene.data_mut();
+        src.copy_from_slice(self.frame.data());
+        let frame = self.frame.data_mut();
+        let (xmax, ymax) = (w as isize - 1, h as isize - 1);
+        let at = |x: usize, y: usize, (dx, dy): (isize, isize)| {
+            ((y as isize - dy).clamp(0, ymax) as usize * w + (x as isize - dx).clamp(0, xmax) as usize) * 4
+        };
+        for by in 0..bh {
+            for bx in 0..bw {
+                if hash01(gop.wrapping_mul(104_729) ^ (by * bw + bx), 81) >= cover {
+                    continue;
+                }
+                // blocks in the same 4x4 region share a motion vector, like a codec's
+                let region = gop.wrapping_mul(7919) ^ ((by / 4) * 1000 + bx / 4);
+                let mx = (hash01(region, 82) - 0.5) * 2.0 * reach - vel.0 * 3.0 * s * amount;
+                let my = (hash01(region, 83) - 0.5) * 1.2 * reach - vel.1 * 3.0 * s * amount;
+                // most regions smear (bright pixels drag into trails), the rest just slide
+                let smear = hash01(region, 84) < 0.6;
+                let taps = [1.0, 0.75, 0.5, 0.25].map(|k: f32| ((mx * k).round() as isize, (my * k).round() as isize));
+                for y in by * bs..((by + 1) * bs).min(h) {
+                    for x in bx * bs..((bx + 1) * bs).min(w) {
+                        let o = (y * w + x) * 4;
+                        if smear {
+                            for d in taps {
+                                let q = at(x, y, d);
+                                for c in 0..4 {
+                                    frame[o + c] = frame[o + c].max(src[q + c]);
+                                }
+                            }
+                        } else {
+                            let q = at(x, y, taps[0]);
+                            frame[o..o + 4].copy_from_slice(&src[q..q + 4]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Worn VHS tape: rows wobble sideways, colour bleeds to the right and washes out, a noisy tracking
+    /// band rolls down the picture and the bottom rows tear like a head switch.
+    fn vhs(&mut self, amount: f32, t: f64) {
+        let (w, h) = (self.frame.width() as usize, self.frame.height() as usize);
+        let s = self.s;
+        let t = t.max(0.0);
+        let tf = (t / 1000.0) as f32;
+        let frame_no = (t * 60.0 / 1000.0) as usize;
+        // smoothing along the row, in 1/256: chroma smears much further than luma
+        let ky = (256.0 / (1.0 + 1.2 * amount * s)) as i32;
+        let kc = (256.0 / (1.0 + 22.0 * amount * s)) as i32;
+        let sat = (256.0 * (1.0 - 0.35 * amount)) as i32;
+        let band_h = h as f32 * (0.02 + 0.025 * amount);
+        let band_y = (tf * 0.11 + 0.3).fract() * (h as f32 + 2.0 * band_h) - band_h;
+        let head = ((h as f32 * 0.02) as usize).max(1);
+        let data = self.frame.data_mut();
+        let row = &mut self.row;
+        for y in 0..h {
+            let yf = y as f32;
+            // slow bends down the picture, a faster ripple and a little jitter per row
+            let mut dx = amount
+                * s
+                * (2.5 * (yf / h as f32 * 9.0 + tf * 1.3).sin()
+                    + 1.5 * (yf * 0.045 / s + tf * 17.0).sin()
+                    + 1.6 * (hash01(y ^ frame_no.wrapping_mul(31), 72) - 0.5));
+            let d = ((yf - band_y) / band_h).abs();
+            let band = if d < 1.0 { 1.0 - d * d } else { 0.0 };
+            if band > 0.0 {
+                dx += band * amount * s * (hash01(y ^ frame_no.wrapping_mul(7919), 71) - 0.3) * 22.0;
+            }
+            if y + head >= h {
+                let k = (y + head - h) as f32 / head as f32;
+                dx += k * k * 40.0 * s * amount;
+            }
+            let dx = dx.round() as isize;
+            let line = &mut data[y * w * 4..(y + 1) * w * 4];
+            row.clear();
+            row.extend_from_slice(line);
+            let specks = (band * 0.05 * amount * 65535.0) as u32;
+            // running luma and chroma, x256
+            let (mut ly, mut lcb, mut lcr) = (0i32, 0i32, 0i32);
+            let src = row.as_chunks::<4>().0;
+            for (x, px) in line.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let s = src[(x as isize - dx).clamp(0, w as isize - 1) as usize];
+                let (r, g, b, a) = (s[0] as i32, s[1] as i32, s[2] as i32, s[3] as i32);
+                let l = (r * 54 + g * 183 + b * 19) >> 8;
+                let (cb, cr) = ((b - l) << 8, (r - l) << 8);
+                if x == 0 {
+                    (ly, lcb, lcr) = (l << 8, cb, cr);
+                }
+                ly += (((l << 8) - ly) * ky) >> 8;
+                lcb += ((cb - lcb) * kc) >> 8;
+                lcr += ((cr - lcr) * kc) >> 8;
+                let mut l2 = ly >> 8;
+                if specks > 0 && (hash01(x + y * w, frame_no as u32) * 65535.0) as u32 > 65535 - specks {
+                    l2 += 150;
+                }
+                let (cb2, cr2) = (((lcb >> 8) * sat) >> 8, ((lcr >> 8) * sat) >> 8);
+                px[0] = (l2 + cr2).clamp(0, a) as u8;
+                px[1] = (l2 - (((54 * cr2 + 19 * cb2) * 358) >> 16)).clamp(0, a) as u8;
+                px[2] = (l2 + cb2).clamp(0, a) as u8;
+                px[3] = a as u8;
             }
         }
     }
@@ -1967,7 +2434,7 @@ mod tests {
     fn settle_is_bounded_for_any_t() {
         let (font, tl, look) = sample();
         let (fx, lines, media) = (Effects::default(), BTreeMap::new(), Media::default());
-        let scene = Scene { tl: &tl, look: &look, fx: &fx, lines: &lines, beats: &[], media: &media, photo_clips: None };
+        let scene = Scene { tl: &tl, look: &look, fx: &fx, lines: &lines, beats: &[], media: &media, photo_clips: None, layers: &[] };
         let started = std::time::Instant::now();
         let mut st = Stepper::default();
         for t in [1e18, f64::INFINITY, f64::NAN, -5.0, 0.0, 4000.0] {
@@ -2023,15 +2490,29 @@ mod tests {
         let at = mid_line(&tl, 2);
         let clean = Effects::preset(Preset::Clean);
         let none = BTreeMap::new();
-        let scene = Scene { tl: &tl, look: &look, fx: &clean, lines: &none, beats: &[], media: &media, photo_clips: None };
+        let scene = Scene { tl: &tl, look: &look, fx: &clean, lines: &none, beats: &[], media: &media, photo_clips: None, layers: &[] };
         let mut a = Surface::new(0.5);
         render_at(&font, &scene, at, &mut a);
 
         // knobs below their skip thresholds, default per-line entries and beats without pulse
-        let tiny = Effects { bloom: 0.001, grain: 0.001, chroma: 0.001, scanlines: 0.001, light_leak: 0.001, glitch: 0.001, ..clean };
+        let tiny = Effects {
+            bloom: 0.001,
+            grain: 0.001,
+            chroma: 0.001,
+            scanlines: 0.001,
+            light_leak: 0.001,
+            glitch: 0.001,
+            vhs: 0.001,
+            datamosh: 0.001,
+            glass: 0.001,
+            shake: 0.001,
+            pulse: 0.001,
+            ..clean
+        };
         let defaults: BTreeMap<usize, LineFx> = (0..tl.lines.len()).map(|i| (i, LineFx::default())).collect();
         let beats: Vec<f64> = (0..40).map(|i| i as f64 * 500.0).collect();
-        let scene = Scene { tl: &tl, look: &look, fx: &tiny, lines: &defaults, beats: &beats, media: &media, photo_clips: None };
+        let scene =
+            Scene { tl: &tl, look: &look, fx: &tiny, lines: &defaults, beats: &beats, media: &media, photo_clips: None, layers: &[] };
         let mut b = Surface::new(0.5);
         render_at(&font, &scene, at, &mut b);
         assert!(a.frame.data() == b.frame.data());
@@ -2039,7 +2520,7 @@ mod tests {
         // and every preset is deterministic but different from Clean
         for p in Preset::ALL.into_iter().skip(1) {
             let fx = Effects::preset(p);
-            let scene = Scene { tl: &tl, look: &look, fx: &fx, lines: &none, beats: &[], media: &media, photo_clips: None };
+            let scene = Scene { tl: &tl, look: &look, fx: &fx, lines: &none, beats: &[], media: &media, photo_clips: None, layers: &[] };
             render_at(&font, &scene, at, &mut b);
             let first = b.frame.data().to_vec();
             assert!(first != a.frame.data(), "{p:?}");
@@ -2057,7 +2538,7 @@ mod tests {
         let line = 2;
         let at = tl.times[tl.lines[line].start] + 80.0;
         let mut plain = Surface::new(0.5);
-        let scene = Scene { tl: &tl, look: &look, fx: &fx, lines: &none, beats: &[], media: &media, photo_clips: None };
+        let scene = Scene { tl: &tl, look: &look, fx: &fx, lines: &none, beats: &[], media: &media, photo_clips: None, layers: &[] };
         render_at(&font, &scene, at, &mut plain);
         let mut s = Surface::new(0.5);
         let mean = |px: &Pixmap| px.data().iter().map(|&v| v as u64).sum::<u64>() as f64 / px.data().len() as f64;
@@ -2090,7 +2571,7 @@ mod tests {
         let none = BTreeMap::new();
         let at = mid_line(&tl, 1);
         let beats = [at - 10.0];
-        let scene = Scene { tl: &tl, look: &look, fx: &fx, lines: &none, beats: &beats, media: &media, photo_clips: None };
+        let scene = Scene { tl: &tl, look: &look, fx: &fx, lines: &none, beats: &beats, media: &media, photo_clips: None, layers: &[] };
         assert!(scene.pulse(at) > 0.9 && scene.pulse(at + 1000.0) < 0.01);
         let calm = Scene { beats: &[], ..scene };
         let step = |sc: &Scene| {
@@ -2107,7 +2588,7 @@ mod tests {
         let media = Media::default();
         let fx = Effects::preset(Preset::Cinematic);
         let none = BTreeMap::new();
-        let scene = Scene { tl: &tl, look: &look, fx: &fx, lines: &none, beats: &[], media: &media, photo_clips: None };
+        let scene = Scene { tl: &tl, look: &look, fx: &fx, lines: &none, beats: &[], media: &media, photo_clips: None, layers: &[] };
         let mut s = Surface::new_transparent(0.5);
         render_at(&font, &scene, mid_line(&tl, 2), &mut s);
         let d = s.frame.data();
@@ -2118,6 +2599,156 @@ mod tests {
         assert!(d.as_chunks::<4>().0.iter().all(|p| p[0] <= p[3] && p[1] <= p[3] && p[2] <= p[3]), "not premultiplied");
     }
 
+    /// Each new whole-frame effect on its own, at a strength that clearly shows.
+    fn new_effects() -> [(&'static str, Effects); 5] {
+        let d = Effects::default();
+        [
+            ("vhs", Effects { vhs: 0.8, ..d }),
+            ("datamosh", Effects { datamosh: 0.8, ..d }),
+            ("glass", Effects { glass: 0.7, ..d }),
+            ("shake", Effects { shake: 0.9, shake_speed: 0.7, ..d }),
+            ("pulse", Effects { pulse: 0.9, pulse_beats: false, ..d }),
+        ]
+    }
+
+    /// A moment shortly after a pulse beat at 120 BPM, while `line` is being typed.
+    fn on_beat(tl: &Timeline, line: usize) -> f64 {
+        (mid_line(tl, line) / 500.0).floor() * 500.0 + 40.0
+    }
+
+    #[test]
+    fn new_effects_show_and_are_deterministic() {
+        let (font, tl, look) = sample();
+        let media = Media::default();
+        let none = BTreeMap::new();
+        let at = on_beat(&tl, 2);
+        let clean = Effects::default();
+        let scene = Scene { tl: &tl, look: &look, fx: &clean, lines: &none, beats: &[], media: &media, photo_clips: None, layers: &[] };
+        let mut plain = Surface::new(0.5);
+        render_at(&font, &scene, at, &mut plain);
+        let mut s = Surface::new(0.5);
+        for (name, fx) in new_effects()
+            .into_iter()
+            .chain([Preset::VhsTape, Preset::DreamGlass, Preset::HypePulse].map(|p| (p.label(), Effects::preset(p))))
+        {
+            let scene = Scene { fx: &fx, ..scene };
+            render_at(&font, &scene, at, &mut s);
+            let first = s.frame.data().to_vec();
+            assert!(first != plain.frame.data(), "{name} changes nothing");
+            // another moment in between must not leak into the next frame
+            render_at(&font, &scene, at - 700.0, &mut s);
+            render_at(&font, &scene, at, &mut s);
+            assert!(first == s.frame.data(), "{name} is not deterministic");
+        }
+    }
+
+    #[test]
+    fn shake_moves_the_camera_and_blurs() {
+        let (font, tl, look) = sample();
+        let media = Media::default();
+        let none = BTreeMap::new();
+        let (calm, shaky) = (Effects::default(), Effects { shake: 1.0, shake_speed: 1.0, ..Effects::default() });
+        let scene = Scene { tl: &tl, look: &look, fx: &calm, lines: &none, beats: &[], media: &media, photo_clips: None, layers: &[] };
+        let at = mid_line(&tl, 1);
+        let step = |sc: &Scene, t: f64| {
+            let mut st = Stepper::default();
+            st.settle(&font, sc, t, CamCfg::default());
+            st.step(&font, sc, t, 1.0 / 60.0, true, CamCfg::default(), t)
+        };
+        let (a, b) = (step(&scene, at), step(&Scene { fx: &shaky, ..scene }, at));
+        assert!((a.cam.ax - b.cam.ax).abs() + (a.cam.ay - b.cam.ay).abs() > 1.0);
+        // somewhere in a second of shaking the camera moves fast enough to blur
+        let fast = (0..60).map(|i| step(&Scene { fx: &shaky, ..scene }, at + i as f64 * 16.0)).any(|p| p.vx.hypot(p.vy) > 5.0);
+        assert!(fast);
+    }
+
+    #[test]
+    fn pulse_follows_bpm_or_beats() {
+        let (_, tl, look) = sample();
+        let (media, none) = (Media::default(), BTreeMap::new());
+        let fx = Effects { pulse: 1.0, pulse_bpm: 60.0, pulse_beats: false, ..Effects::default() };
+        let beats = [1500.0];
+        let scene = Scene { tl: &tl, look: &look, fx: &fx, lines: &none, beats: &beats, media: &media, photo_clips: None, layers: &[] };
+        assert!(scene.rhythm(3000.0) > 0.99 && scene.rhythm(3800.0) < 0.05);
+        let locked = Effects { pulse_beats: true, ..fx };
+        let scene = Scene { fx: &locked, ..scene };
+        assert!(scene.rhythm(1500.0) > 0.99 && scene.rhythm(3000.0) < 0.01 && scene.rhythm(1000.0) == 0.0);
+        // with no beats found it falls back to the BPM
+        assert!(Scene { beats: &[], ..scene }.rhythm(3000.0) > 0.99);
+    }
+
+    #[test]
+    fn text_animators_keep_layout_and_timing() {
+        let look = Look { intro: false, ..Look::default() };
+        let src = crate::convert::lyrics_to_code("[00:01.00]first line here\n[00:09.00]second line too");
+        let tl = crate::timeline::build(&src, 75.0, 700.0, true, look.lead_ms(), &[]);
+        let mut font = Font::load().unwrap();
+        font.prepare(tl.text.iter().copied());
+        let (media, none) = (Media::default(), BTreeMap::new());
+        let base = Effects::default();
+        let scene = Scene { tl: &tl, look: &look, fx: &base, lines: &none, beats: &[], media: &media, photo_clips: None, layers: &[] };
+        let line = (0..tl.lines.len()).find(|&i| tl.lines[i].len > 8).unwrap();
+        let ln = &tl.lines[line];
+        let mid = tl.times[ln.start + 6] + 30.0;
+        let settled = tl.times[ln.start + ln.len - 1] + 3000.0;
+        let frame = |sc: &Scene, t: f64| {
+            let mut s = Surface::new(0.5);
+            render_at(&font, sc, t, &mut s);
+            s.frame.data().to_vec()
+        };
+        let params = |sc: &Scene, t: f64| {
+            let mut st = Stepper::default();
+            st.settle(&font, sc, t, CamCfg::default());
+            st.step(&font, sc, t, 1.0 / 60.0, true, CamCfg::default(), t)
+        };
+        let (type_mid, type_late) = (frame(&scene, mid), frame(&scene, settled));
+        for anim in TextAnim::ALL.into_iter().skip(1) {
+            let fx = Effects { text_anim: anim, ..base };
+            let sc = Scene { fx: &fx, ..scene };
+            // the same chars at the same moments, so the camera and caret do not change
+            assert!(params(&sc, mid) == params(&scene, mid), "{anim:?}");
+            let m = frame(&sc, mid);
+            assert!(m != type_mid, "{anim:?} shows nothing mid-reveal");
+            assert!(frame(&sc, settled) == type_late, "{anim:?} has not settled");
+            // a per-line choice wins over the project default
+            let lines = BTreeMap::from([(line, LineFx { anim: Some(anim), ..LineFx::default() })]);
+            assert!(frame(&Scene { lines: &lines, ..scene }, mid) == m, "{anim:?} per line");
+            let back = BTreeMap::from([(line, LineFx { anim: Some(TextAnim::Typewriter), ..LineFx::default() })]);
+            assert!(frame(&Scene { lines: &back, ..sc }, mid) == type_mid, "{anim:?} override");
+        }
+    }
+
+    /// Writes %TEMP%/lyricom_fx_<effect>.png for each new effect and preset and lyricom_anim_<animator>.png
+    /// for each text animator mid-reveal. Run with: cargo test --release new_effects_snapshots -- --ignored
+    #[test]
+    #[ignore]
+    fn new_effects_snapshots() {
+        let (font, tl, look) = sample();
+        let (media, none) = (Media::default(), BTreeMap::new());
+        let dir = std::env::temp_dir();
+        let slug = |s: &str| s.to_lowercase().replace([' ', '-'], "_");
+        let at = on_beat(&tl, 2);
+        let presets = [Preset::VhsTape, Preset::DreamGlass, Preset::HypePulse].map(|p| (p.label(), Effects::preset(p)));
+        for (name, fx) in new_effects().into_iter().chain(presets) {
+            let scene = Scene { tl: &tl, look: &look, fx: &fx, lines: &none, beats: &[], media: &media, photo_clips: None, layers: &[] };
+            let mut s = Surface::new(1.0);
+            render_at(&font, &scene, at, &mut s);
+            let out = dir.join(format!("lyricom_fx_{}.png", slug(name)));
+            s.frame.save_png(&out).unwrap();
+            println!("{}", out.display());
+        }
+        let ln = &tl.lines[2];
+        let mid = tl.times[ln.start + ln.len / 2] + 40.0;
+        for anim in TextAnim::ALL {
+            let fx = Effects { text_anim: anim, ..Effects::default() };
+            let scene = Scene { tl: &tl, look: &look, fx: &fx, lines: &none, beats: &[], media: &media, photo_clips: None, layers: &[] };
+            let mut s = Surface::new(1.0);
+            render_at(&font, &scene, mid, &mut s);
+            let out = dir.join(format!("lyricom_anim_{}.png", slug(anim.label())));
+            s.frame.save_png(&out).unwrap();
+            println!("{}", out.display());
+        }
+    }
     /// Writes %TEMP%/lyricom_fx_<preset>.png, lyricom_hit_<hit>.png and lyricom_cam_<move>.png.
     /// Run with: cargo test --release effects_snapshots -- --ignored
     #[test]
@@ -2131,7 +2762,7 @@ mod tests {
         let at = mid_line(&tl, 2);
         for p in Preset::ALL {
             let fx = Effects::preset(p);
-            let scene = Scene { tl: &tl, look: &look, fx: &fx, lines: &none, beats: &[], media: &media, photo_clips: None };
+            let scene = Scene { tl: &tl, look: &look, fx: &fx, lines: &none, beats: &[], media: &media, photo_clips: None, layers: &[] };
             let mut s = Surface::new(1.0);
             render_at(&font, &scene, at, &mut s);
             let out = dir.join(format!("lyricom_fx_{}.png", slug(p.label())));
@@ -2142,7 +2773,7 @@ mod tests {
         let line = 2;
         for hit in Hit::ALL.into_iter().skip(1) {
             let lines = BTreeMap::from([(line, LineFx { hit, ..LineFx::default() })]);
-            let scene = Scene { tl: &tl, look: &look, fx: &fx, lines: &lines, beats: &[], media: &media, photo_clips: None };
+            let scene = Scene { tl: &tl, look: &look, fx: &fx, lines: &lines, beats: &[], media: &media, photo_clips: None, layers: &[] };
             let mut s = Surface::new(1.0);
             render_at(&font, &scene, tl.times[tl.lines[line].start] + 80.0, &mut s);
             let out = dir.join(format!("lyricom_hit_{}.png", slug(hit.label())));
@@ -2151,7 +2782,7 @@ mod tests {
         }
         for mv in CamMove::ALL.into_iter().skip(1) {
             let lines = BTreeMap::from([(line, LineFx { camera: mv, color: Some([0x22, 0xd3, 0xee]), ..LineFx::default() })]);
-            let scene = Scene { tl: &tl, look: &look, fx: &fx, lines: &lines, beats: &[], media: &media, photo_clips: None };
+            let scene = Scene { tl: &tl, look: &look, fx: &fx, lines: &lines, beats: &[], media: &media, photo_clips: None, layers: &[] };
             let mut s = Surface::new(1.0);
             render_at(&font, &scene, at, &mut s);
             let out = dir.join(format!("lyricom_cam_{}.png", slug(mv.label())));
@@ -2159,7 +2790,7 @@ mod tests {
             println!("{}", out.display());
         }
         let fx = Effects::preset(Preset::Cinematic);
-        let scene = Scene { tl: &tl, look: &look, fx: &fx, lines: &none, beats: &[], media: &media, photo_clips: None };
+        let scene = Scene { tl: &tl, look: &look, fx: &fx, lines: &none, beats: &[], media: &media, photo_clips: None, layers: &[] };
         let mut s = Surface::new_transparent(1.0);
         render_at(&font, &scene, at, &mut s);
         let out = dir.join("lyricom_fx_transparent.png");

@@ -3,6 +3,7 @@
 use crate::convert;
 use crate::cover::{Size, Spec};
 use crate::export::Format;
+use crate::overlay::{Layer, MAX_LAYERS};
 use crate::render::{CamCfg, Look, Media};
 use crate::timeline::{self, Timeline};
 use serde::{Deserialize, Serialize};
@@ -90,6 +91,56 @@ pub struct Effects {
     pub glitch: f32,
     /// How strongly beats push the camera and glow.
     pub beat_pulse: f32,
+    /// Worn tape: colour bleed, wobbling rows, a rolling tracking band, washed-out colour.
+    pub vhs: f32,
+    /// Blocks of the picture dragged and smeared along motion vectors.
+    pub datamosh: f32,
+    /// Refraction of the frame through rippled glass.
+    pub glass: f32,
+    /// Handheld camera shake.
+    pub shake: f32,
+    /// 0 slow sway .. 1 fast jitter; not keyframeable, since changing it shifts the whole shake.
+    pub shake_speed: f32,
+    /// Rhythmic zoom and brightness pulse.
+    pub pulse: f32,
+    /// Pulse tempo; not keyframeable, since changing it shifts every later beat.
+    pub pulse_bpm: f32,
+    /// Pulse on the song's detected beats instead of `pulse_bpm` (which is used when there are none).
+    pub pulse_beats: bool,
+    /// How characters appear, unless a line overrides it.
+    pub text_anim: TextAnim,
+}
+
+/// Allowed `Effects::pulse_bpm`.
+pub const PULSE_BPM_RANGE: (f32, f32) = (30.0, 300.0);
+
+/// How each character appears when it is typed. Timing stays the same; only the look of the reveal changes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub enum TextAnim {
+    #[default]
+    Typewriter,
+    /// Scales up past full size and settles.
+    Pop,
+    /// Bobs on a sine for a while after appearing.
+    Wave,
+    /// Random glyphs that resolve into the real one.
+    Scramble,
+    /// Slides up while fading in.
+    FadeUp,
+}
+
+impl TextAnim {
+    pub const ALL: [TextAnim; 5] = [TextAnim::Typewriter, TextAnim::Pop, TextAnim::Wave, TextAnim::Scramble, TextAnim::FadeUp];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            TextAnim::Typewriter => "Typewriter",
+            TextAnim::Pop => "Per-letter pop",
+            TextAnim::Wave => "Wave",
+            TextAnim::Scramble => "Scramble",
+            TextAnim::FadeUp => "Fade up",
+        }
+    }
 }
 
 impl Default for Effects {
@@ -107,6 +158,15 @@ impl Default for Effects {
             warmth: 0.0,
             glitch: 0.0,
             beat_pulse: 0.0,
+            vhs: 0.0,
+            datamosh: 0.0,
+            glass: 0.0,
+            shake: 0.0,
+            shake_speed: 0.4,
+            pulse: 0.0,
+            pulse_bpm: 120.0,
+            pulse_beats: true,
+            text_anim: TextAnim::Typewriter,
         }
     }
 }
@@ -118,10 +178,22 @@ pub enum Preset {
     RetroCrt,
     Dreamy,
     Noir,
+    VhsTape,
+    DreamGlass,
+    HypePulse,
 }
 
 impl Preset {
-    pub const ALL: [Preset; 5] = [Preset::Clean, Preset::Cinematic, Preset::RetroCrt, Preset::Dreamy, Preset::Noir];
+    pub const ALL: [Preset; 8] = [
+        Preset::Clean,
+        Preset::Cinematic,
+        Preset::RetroCrt,
+        Preset::Dreamy,
+        Preset::Noir,
+        Preset::VhsTape,
+        Preset::DreamGlass,
+        Preset::HypePulse,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -130,6 +202,9 @@ impl Preset {
             Preset::RetroCrt => "Retro CRT",
             Preset::Dreamy => "Dreamy",
             Preset::Noir => "Noir",
+            Preset::VhsTape => "VHS Tape",
+            Preset::DreamGlass => "Dream Glass",
+            Preset::HypePulse => "Hype Pulse",
         }
     }
 
@@ -185,6 +260,47 @@ impl Effects {
             Preset::Noir => {
                 Effects { glow: 0.5, bloom: 0.15, grain: 0.35, vignette: 1.0, contrast: 1.3, saturation: 0.0, warmth: -0.1, ..d }
             }
+            Preset::VhsTape => Effects {
+                glow: 0.85,
+                bloom: 0.2,
+                grain: 0.2,
+                scanlines: 0.25,
+                vignette: 0.9,
+                contrast: 1.05,
+                warmth: 0.12,
+                vhs: 0.8,
+                shake: 0.12,
+                shake_speed: 0.3,
+                text_anim: TextAnim::Scramble,
+                ..d
+            },
+            Preset::DreamGlass => Effects {
+                glow: 1.0,
+                bloom: 0.5,
+                chroma: 0.1,
+                vignette: 0.6,
+                light_leak: 0.35,
+                contrast: 0.95,
+                saturation: 0.9,
+                warmth: 0.15,
+                glass: 0.6,
+                text_anim: TextAnim::FadeUp,
+                ..d
+            },
+            Preset::HypePulse => Effects {
+                glow: 1.1,
+                bloom: 0.4,
+                chroma: 0.3,
+                vignette: 0.9,
+                contrast: 1.15,
+                saturation: 1.2,
+                glitch: 0.1,
+                shake: 0.3,
+                shake_speed: 0.6,
+                pulse: 0.8,
+                text_anim: TextAnim::Pop,
+                ..d
+            },
         }
     }
 }
@@ -207,10 +323,15 @@ pub enum Param {
     Glitch,
     PhotoStrength,
     BeatPulse,
+    Vhs,
+    Datamosh,
+    Glass,
+    Shake,
+    Pulse,
 }
 
 impl Param {
-    pub const ALL: [Param; 15] = [
+    pub const ALL: [Param; 20] = [
         Param::Depth,
         Param::Motion,
         Param::Glow,
@@ -226,6 +347,11 @@ impl Param {
         Param::Glitch,
         Param::PhotoStrength,
         Param::BeatPulse,
+        Param::Vhs,
+        Param::Datamosh,
+        Param::Glass,
+        Param::Shake,
+        Param::Pulse,
     ];
 
     pub fn label(self) -> &'static str {
@@ -245,6 +371,11 @@ impl Param {
             Param::Glitch => "Glitch",
             Param::PhotoStrength => "Photo visibility",
             Param::BeatPulse => "Beat pulse",
+            Param::Vhs => "VHS",
+            Param::Datamosh => "Datamosh",
+            Param::Glass => "Glass",
+            Param::Shake => "Handheld shake",
+            Param::Pulse => "Pulse",
         }
     }
 
@@ -308,6 +439,11 @@ impl Param {
             Param::Warmth => &mut fx.warmth,
             Param::Glitch => &mut fx.glitch,
             Param::BeatPulse => &mut fx.beat_pulse,
+            Param::Vhs => &mut fx.vhs,
+            Param::Datamosh => &mut fx.datamosh,
+            Param::Glass => &mut fx.glass,
+            Param::Shake => &mut fx.shake,
+            Param::Pulse => &mut fx.pulse,
             Param::Depth | Param::Motion | Param::PhotoStrength => return None,
         })
     }
@@ -322,26 +458,84 @@ pub enum Ease {
     Ease,
     /// Keep this value until the next key.
     Hold,
+    EaseIn,
+    EaseOut,
+    Bezier,
+    Bounce,
+    Elastic,
 }
 
 impl Ease {
-    pub const ALL: [Ease; 3] = [Ease::Linear, Ease::Ease, Ease::Hold];
+    pub const ALL: [Self; 8] =
+        [Self::Linear, Self::Ease, Self::Hold, Self::EaseIn, Self::EaseOut, Self::Bezier, Self::Bounce, Self::Elastic];
 
     pub fn label(self) -> &'static str {
         match self {
             Ease::Linear => "Linear",
             Ease::Ease => "Ease",
             Ease::Hold => "Hold",
+            Ease::EaseIn => "Ease in",
+            Ease::EaseOut => "Ease out",
+            Ease::Bezier => "Bézier",
+            Ease::Bounce => "Bounce",
+            Ease::Elastic => "Elastic",
         }
     }
 
-    fn apply(self, u: f32) -> f32 {
+    pub fn sample(self, u: f32) -> f32 {
+        if u <= 0.0 || u >= 1.0 {
+            return u.clamp(0.0, 1.0);
+        }
         match self {
             Ease::Linear => u,
             Ease::Ease => u * u * (3.0 - 2.0 * u),
             Ease::Hold => 0.0,
+            Ease::EaseIn => u * u * u,
+            Ease::EaseOut => 1.0 - (1.0 - u).powi(3),
+            Ease::Bezier => {
+                let mut lo = 0.0;
+                let mut hi = 1.0;
+                for _ in 0..12 {
+                    let t = (lo + hi) * 0.5;
+                    let x = 3.0 * (1.0 - t) * t * (0.42 * (1.0 - t) + 0.58 * t) + t * t * t;
+                    if x < u {
+                        lo = t;
+                    } else {
+                        hi = t;
+                    }
+                }
+                let t = (lo + hi) * 0.5;
+                t * t * (3.0 - 2.0 * t)
+            }
+            Ease::Bounce => {
+                let (t, base) = if u < 1.0 / 2.75 {
+                    (u, 0.0)
+                } else if u < 2.0 / 2.75 {
+                    (u - 1.5 / 2.75, 0.75)
+                } else if u < 2.5 / 2.75 {
+                    (u - 2.25 / 2.75, 0.9375)
+                } else {
+                    (u - 2.625 / 2.75, 0.984375)
+                };
+                7.5625 * t * t + base
+            }
+            Ease::Elastic => 1.0 + 2.0f32.powf(-10.0 * u) * ((u * 10.0 - 0.75) * std::f32::consts::TAU / 3.0).sin(),
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn easing_presets_reach_keyframes_and_have_distinct_motion() {
+    for ease in Ease::ALL {
+        assert_eq!(ease.sample(0.0), 0.0, "{ease:?}");
+        assert_eq!(ease.sample(1.0), 1.0, "{ease:?}");
+    }
+    assert!(Ease::EaseIn.sample(0.3) < 0.3);
+    assert!(Ease::EaseOut.sample(0.3) > 0.3);
+    assert!((Ease::Bezier.sample(0.3) - Ease::Ease.sample(0.3)).abs() > 0.01);
+    assert!(Ease::Elastic.sample(0.15) > 1.0);
+    assert!(Ease::Bounce.sample(0.4) > Ease::Bounce.sample(0.54));
 }
 
 #[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
@@ -381,7 +575,8 @@ impl Track {
             return Some(b.v);
         }
         let u = ((t - a.t) / span) as f32;
-        Some(a.v + (b.v - a.v) * a.ease.apply(u))
+        let (lo, hi) = self.param.range();
+        Some((a.v + (b.v - a.v) * a.ease.sample(u)).clamp(lo, hi))
     }
 
     /// Adds a key, or updates the value of one within 1 ms of `t`. Returns its index.
@@ -471,11 +666,13 @@ pub struct LineFx {
     /// Multiplies the time per char; 2.0 types the line twice as slowly.
     pub speed: f32,
     pub camera: CamMove,
+    /// Text animator for this line; None uses the project's `Effects::text_anim`.
+    pub anim: Option<TextAnim>,
 }
 
 impl Default for LineFx {
     fn default() -> Self {
-        LineFx { hit: Hit::None, color: None, speed: 1.0, camera: CamMove::Auto }
+        LineFx { hit: Hit::None, color: None, speed: 1.0, camera: CamMove::Auto, anim: None }
     }
 }
 
@@ -501,11 +698,151 @@ impl Default for CoverSettings {
 pub struct ExportSettings {
     pub format: Format,
     pub with_audio: bool,
+    /// Frames per second of a GIF, `GIF_FPS_RANGE`.
+    pub gif_fps: u32,
+    /// Audio-only exports: the whole trimmed song instead of the video's length.
+    pub audio_full_song: bool,
+    /// Timeline ms of a single-frame export; set when the job is queued, never saved.
+    #[serde(skip)]
+    pub frame_ms: f64,
 }
 
 impl Default for ExportSettings {
     fn default() -> Self {
-        ExportSettings { format: Format::Mp4, with_audio: true }
+        ExportSettings { format: Format::Mp4, with_audio: true, gif_fps: 30, audio_full_song: false, frame_ms: 0.0 }
+    }
+}
+
+pub const GIF_FPS_RANGE: (u32, u32) = (10, 30);
+/// Song volume in percent.
+pub const VOLUME_RANGE: (f32, f32) = (0.0, 200.0);
+/// Fade length in seconds.
+pub const FADE_RANGE: (f64, f64) = (0.0, 30.0);
+/// Gain of each EQ band in dB.
+pub const EQ_RANGE: (f32, f32) = (-12.0, 12.0);
+/// Most hand-placed (or hidden) beat marks a project keeps.
+pub const MAX_BEAT_MARKS: usize = 20_000;
+/// A hidden mark or a toggle hits a beat this close, in seconds.
+pub const BEAT_HIT_S: f64 = 0.06;
+
+/// Song processing for export and preview, and hand-edited beat marks.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AudioSettings {
+    /// Percent, `VOLUME_RANGE`; applied after the EQ and normalize.
+    pub volume: f32,
+    /// Seconds; `None` keeps the classic 0.8 s fade-in when the look's fade is on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fade_in_s: Option<f64>,
+    /// Seconds; `None` keeps the classic 1.2 s fade-out when the look's fade is on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fade_out_s: Option<f64>,
+    /// Low shelf (100 Hz), peak (1 kHz) and high shelf (8 kHz) gains in dB.
+    pub eq_low_db: f32,
+    pub eq_mid_db: f32,
+    pub eq_high_db: f32,
+    /// Peak-normalize (phone) / loudness-normalize (desktop ffmpeg) before the volume.
+    pub normalize: bool,
+    /// Beats added by hand, in song seconds, sorted.
+    pub beats_manual: Vec<f64>,
+    /// Detected beats removed by hand, in song seconds, sorted.
+    pub beats_hidden: Vec<f64>,
+}
+
+impl Default for AudioSettings {
+    fn default() -> Self {
+        AudioSettings {
+            volume: 100.0,
+            fade_in_s: None,
+            fade_out_s: None,
+            eq_low_db: 0.0,
+            eq_mid_db: 0.0,
+            eq_high_db: 0.0,
+            normalize: false,
+            beats_manual: Vec::new(),
+            beats_hidden: Vec::new(),
+        }
+    }
+}
+
+impl AudioSettings {
+    /// Fade-in and fade-out seconds: the set lengths, else 0.8 / 1.2 s when `look_fade` is on.
+    pub fn fades(&self, look_fade: bool) -> (f64, f64) {
+        let classic = |d: f64| if look_fade { d } else { 0.0 };
+        (self.fade_in_s.unwrap_or(classic(0.8)), self.fade_out_s.unwrap_or(classic(1.2)))
+    }
+
+    pub fn eq(&self) -> [f32; 3] {
+        [self.eq_low_db, self.eq_mid_db, self.eq_high_db]
+    }
+
+    /// Detected onsets without the hidden ones, plus the manual marks; sorted song seconds.
+    pub fn merge_beats(&self, detected: &[f64]) -> Vec<f64> {
+        let hidden = |s: f64| self.beats_hidden.iter().any(|&h| (h - s).abs() < BEAT_HIT_S);
+        let mut out: Vec<f64> = detected.iter().copied().filter(|&s| !hidden(s)).chain(self.beats_manual.iter().copied()).collect();
+        out.sort_by(f64::total_cmp);
+        out.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
+        out
+    }
+
+    /// Adds a manual beat at song second `s`, or removes the beat within `BEAT_HIT_S` of it (a manual mark is
+    /// deleted, a detected one hidden). Returns true when a beat was added.
+    pub fn toggle_beat(&mut self, detected: &[f64], s: f64) -> bool {
+        let near = |v: &[f64]| v.iter().position(|&b| (b - s).abs() < BEAT_HIT_S);
+        if let Some(i) = near(&self.beats_manual) {
+            self.beats_manual.remove(i);
+            return false;
+        }
+        let visible: Vec<f64> = self.merge_beats(detected);
+        if near(&visible).is_some() {
+            self.beats_hidden.push(s);
+            self.beats_hidden.sort_by(f64::total_cmp);
+            return false;
+        }
+        self.beats_manual.push(s);
+        self.beats_manual.sort_by(f64::total_cmp);
+        true
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        in_range32("audio.volume", self.volume, VOLUME_RANGE)?;
+        for (name, f) in [("audio.fade_in_s", self.fade_in_s), ("audio.fade_out_s", self.fade_out_s)] {
+            if let Some(v) = f {
+                in_range64(name, v, FADE_RANGE)?;
+            }
+        }
+        for (name, v) in [("audio.eq_low_db", self.eq_low_db), ("audio.eq_mid_db", self.eq_mid_db), ("audio.eq_high_db", self.eq_high_db)] {
+            in_range32(name, v, EQ_RANGE)?;
+        }
+        for (name, v) in [("audio.beats_manual", &self.beats_manual), ("audio.beats_hidden", &self.beats_hidden)] {
+            if v.len() > MAX_BEAT_MARKS {
+                return Err(format!("{name} has more than {MAX_BEAT_MARKS} marks"));
+            }
+            if let Some(b) = v.iter().find(|b| !(b.is_finite() && (0.0..=MAX_OFFSET_S).contains(*b))) {
+                return Err(format!("{name} must hold song seconds between 0 and {MAX_OFFSET_S} (got {b})"));
+            }
+            if !v.is_sorted() {
+                return Err(format!("{name} must be sorted"));
+            }
+        }
+        Ok(())
+    }
+
+    fn sanitize(&mut self) {
+        let d = AudioSettings::default();
+        self.volume = clamp32(self.volume, VOLUME_RANGE, d.volume);
+        for f in [&mut self.fade_in_s, &mut self.fade_out_s] {
+            *f = f.filter(|v| !v.is_nan()).map(|v| v.clamp(FADE_RANGE.0, FADE_RANGE.1));
+        }
+        for v in [&mut self.eq_low_db, &mut self.eq_mid_db, &mut self.eq_high_db] {
+            *v = clamp32(*v, EQ_RANGE, 0.0);
+        }
+        for v in [&mut self.beats_manual, &mut self.beats_hidden] {
+            v.retain(|b| b.is_finite() && (0.0..=MAX_OFFSET_S).contains(b));
+            v.sort_by(f64::total_cmp);
+            v.dedup();
+            v.truncate(MAX_BEAT_MARKS);
+        }
     }
 }
 
@@ -565,8 +902,11 @@ pub struct Project {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub photo_clips: BTreeMap<usize, PhotoClip>,
     pub photo_gray: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub layers: Vec<Layer>,
     pub cover: CoverSettings,
     pub export: ExportSettings,
+    pub audio: AudioSettings,
 }
 
 impl Default for Project {
@@ -588,8 +928,10 @@ impl Default for Project {
             photos: Vec::new(),
             photo_clips: BTreeMap::new(),
             photo_gray: false,
+            layers: Vec::new(),
             cover: CoverSettings::default(),
             export: ExportSettings::default(),
+            audio: AudioSettings::default(),
         }
     }
 }
@@ -620,7 +962,10 @@ impl Project {
         (clip.out_s > clip.in_s).then_some(clip)
     }
 
+    /// Beat times in timeline ms: the detected onsets (song seconds) merged with the hand-edited marks.
     pub fn audio_beats(&self, tl: &Timeline, onsets_s: &[f64]) -> Vec<f64> {
+        let merged = self.audio.merge_beats(onsets_s);
+        let onsets_s = merged.as_slice();
         let Some(c) = self.song_clip else { return beats_to_timeline(onsets_s, tl.timed, self.offset_s) };
         let start = self.video_start(tl);
         onsets_s.iter().filter(|&&s| (c.in_s..c.out_s).contains(&s)).map(|&s| start + (c.start_s + s - c.in_s) * 1000.0).collect()
@@ -675,9 +1020,10 @@ impl Project {
         Media::load(&self.photos, self.photo_gray)
     }
 
-    /// True when beat times change the picture (beat pulse set or keyed above zero).
+    /// True when beat times change the picture (beat pulse, or the pulse locked to beats, set or keyed above zero).
     pub fn uses_beats(&self) -> bool {
-        self.fx.beat_pulse > 0.0 || self.keys.iter().any(|tr| tr.param == Param::BeatPulse && tr.keys.iter().any(|k| k.v > 0.0))
+        let keyed = |p: Param| self.keys.iter().any(|tr| tr.param == p && tr.keys.iter().any(|k| k.v > 0.0));
+        self.fx.beat_pulse > 0.0 || keyed(Param::BeatPulse) || (self.fx.pulse_beats && (self.fx.pulse > 0.0 || keyed(Param::Pulse)))
     }
 
     /// Cover settings combined with the title, artist, handle and file name from the look.
@@ -738,6 +1084,8 @@ impl Project {
         for p in Param::ALL {
             in_range32(p.label(), *p.field(&mut cam, &mut look, &mut fx), p.range())?;
         }
+        in_range32("fx.shake_speed", self.fx.shake_speed, (0.0, 1.0))?;
+        in_range32("fx.pulse_bpm", self.fx.pulse_bpm, PULSE_BPM_RANGE)?;
         for tr in &self.keys {
             for k in &tr.keys {
                 if !(k.t.is_finite() && k.t >= 0.0) {
@@ -760,6 +1108,13 @@ impl Project {
         }
         if self.photos.len() > MAX_PHOTOS {
             return Err(format!("at most {MAX_PHOTOS} photos are allowed (got {})", self.photos.len()));
+        }
+        if self.layers.len() > MAX_LAYERS || self.layers.iter().any(|layer| !layer.valid(self.photos.len())) {
+            return Err("One or more layers have invalid timing, content, or properties.".into());
+        }
+        self.audio.validate()?;
+        if !(GIF_FPS_RANGE.0..=GIF_FPS_RANGE.1).contains(&self.export.gif_fps) {
+            return Err(format!("export.gif_fps must be between {} and {}", GIF_FPS_RANGE.0, GIF_FPS_RANGE.1));
         }
         if let Some(s) = &self.song {
             local_path(s).map_err(|e| format!("song: {e}"))?;
@@ -790,6 +1145,8 @@ impl Project {
             let v = p.field(&mut self.cam, &mut self.look, &mut self.fx);
             *v = clamp32(*v, p.range(), def);
         }
+        self.fx.shake_speed = clamp32(self.fx.shake_speed, (0.0, 1.0), d.fx.shake_speed);
+        self.fx.pulse_bpm = clamp32(self.fx.pulse_bpm, PULSE_BPM_RANGE, d.fx.pulse_bpm);
         for tr in &mut self.keys {
             tr.keys.retain(|k| k.t.is_finite());
             for k in &mut tr.keys {
@@ -803,7 +1160,11 @@ impl Project {
             l.speed = clamp32(l.speed, LINE_SPEED_RANGE, 1.0);
         }
         self.cover.line = self.cover.line.min(MAX_LINES);
+        self.audio.sanitize();
+        self.export.gif_fps = self.export.gif_fps.clamp(GIF_FPS_RANGE.0, GIF_FPS_RANGE.1);
         self.photos.truncate(MAX_PHOTOS);
+        self.layers.retain(|layer| layer.valid(self.photos.len()));
+        self.layers.truncate(MAX_LAYERS);
         self.photo_clips.retain(|&i, c| {
             *c = PhotoClip { start_s: second(c.start_s), end_s: second(c.end_s) };
             i < self.photos.len() && c.end_s > c.start_s
@@ -873,7 +1234,12 @@ mod tests {
     fn json_roundtrip() {
         let mut p = Project { song: Some(PathBuf::from(r"C:\music\song.mp3")), fx: Effects::preset(Preset::Dreamy), ..Project::default() };
         p.keys.push(track(&[(1000.0, 0.2, Ease::Ease), (3000.0, 1.1, Ease::Hold)]));
-        p.lines.insert(3, LineFx { hit: Hit::Flash, color: Some([255, 80, 80]), speed: 1.5, camera: CamMove::Orbit });
+        p.lines.insert(
+            3,
+            LineFx { hit: Hit::Flash, color: Some([255, 80, 80]), speed: 1.5, camera: CamMove::Orbit, anim: Some(TextAnim::Wave) },
+        );
+        p.fx.text_anim = TextAnim::Scramble;
+        p.fx.pulse_beats = false;
         p.cover.sizes = [true, false, true];
         p.export.format = Format::Mkv;
         let json = serde_json::to_string_pretty(&p).unwrap();
@@ -963,6 +1329,48 @@ mod tests {
         assert!(!p.uses_beats());
         p.keys.push(Track { param: Param::BeatPulse, keys: vec![Key { t: 0.0, v: 0.5, ease: Ease::Linear }] });
         assert!(p.uses_beats());
+        let mut q = Project::default();
+        q.fx.pulse = 0.5;
+        assert!(q.uses_beats());
+        q.fx.pulse_beats = false;
+        assert!(!q.uses_beats());
+    }
+
+    #[test]
+    fn old_projects_get_new_effect_defaults() {
+        let old = r#"{"version": 1, "fx": {"glow": 0.5, "beat_pulse": 0.2}, "lines": {"2": {"hit": "Flash", "speed": 1.5}}}"#;
+        let p = Project::from_json(old).unwrap();
+        assert_eq!(p.fx, Effects { glow: 0.5, beat_pulse: 0.2, ..Effects::default() });
+        assert_eq!(p.fx.text_anim, TextAnim::Typewriter);
+        assert_eq!(p.lines[&2], LineFx { hit: Hit::Flash, speed: 1.5, ..LineFx::default() });
+        assert_eq!(p.lines[&2].anim, None);
+        assert_eq!(Preset::parse("vhs-tape"), Some(Preset::VhsTape));
+        assert_eq!(Preset::parse("Dream Glass"), Some(Preset::DreamGlass));
+        assert_eq!(Preset::parse("hype_pulse"), Some(Preset::HypePulse));
+    }
+
+    #[test]
+    fn sanitize_clamps_new_effects() {
+        let mut p = Project::default();
+        p.fx.vhs = 3.0;
+        p.fx.datamosh = -1.0;
+        p.fx.glass = f32::NAN;
+        p.fx.shake = f32::INFINITY;
+        p.fx.pulse = 2.0;
+        p.fx.shake_speed = 9.0;
+        p.fx.pulse_bpm = 5.0;
+        p.keys.push(Track { param: Param::Glass, keys: vec![Key { t: 0.0, v: 4.0, ease: Ease::Linear }] });
+        assert!(p.validate().unwrap_err().contains("VHS"));
+        p.sanitize();
+        p.validate().unwrap();
+        let f = p.fx;
+        assert_eq!((f.vhs, f.datamosh, f.glass, f.shake, f.pulse), (1.0, 0.0, 0.0, 1.0, 1.0));
+        assert_eq!((f.shake_speed, f.pulse_bpm), (1.0, PULSE_BPM_RANGE.0));
+        assert_eq!(p.keys[0].keys[0].v, 1.0);
+        p.fx.pulse_bpm = f32::NAN;
+        assert!(p.validate().unwrap_err().contains("pulse_bpm"));
+        p.sanitize();
+        assert_eq!(p.fx.pulse_bpm, Effects::default().pulse_bpm);
     }
 
     #[test]
@@ -974,6 +1382,59 @@ mod tests {
         assert_eq!(p.timeline().lines.len(), Project::default().timeline().lines.len());
         p.sanitize();
         assert_eq!(p.lines.keys().copied().collect::<Vec<_>>(), vec![1]);
+    }
+
+    #[test]
+    fn audio_settings_default_and_sanitize() {
+        // projects saved before the audio settings load with neutral ones
+        let p = Project::from_json(r#"{"version": 1, "export": {"format": "Mp4"}}"#).unwrap();
+        assert_eq!(p.audio, AudioSettings::default());
+        assert_eq!((p.export.gif_fps, p.export.audio_full_song), (30, false));
+        assert_eq!(p.audio.fades(true), (0.8, 1.2));
+        assert_eq!(p.audio.fades(false), (0.0, 0.0));
+        let json = serde_json::to_string(&Project::default()).unwrap();
+        assert!(!json.contains("fade_in_s") && !json.contains("frame_ms"), "{json}");
+
+        let audio = AudioSettings {
+            volume: 900.0,
+            fade_in_s: Some(f64::NAN),
+            fade_out_s: Some(99.0),
+            eq_low_db: f32::NAN,
+            eq_mid_db: -40.0,
+            eq_high_db: 5.0,
+            normalize: true,
+            beats_manual: vec![3.0, f64::INFINITY, 1.0, 1.0, -2.0],
+            beats_hidden: vec![MAX_OFFSET_S + 1.0, 2.0],
+        };
+        let mut p = Project { audio, ..Project::default() };
+        p.export.gif_fps = 99;
+        assert!(p.validate().is_err());
+        p.sanitize();
+        p.validate().unwrap();
+        let a = &p.audio;
+        assert_eq!((a.volume, a.fade_in_s, a.fade_out_s), (200.0, None, Some(30.0)));
+        assert_eq!(a.eq(), [0.0, -12.0, 5.0]);
+        assert_eq!((a.beats_manual.clone(), a.beats_hidden.clone()), (vec![1.0, 3.0], vec![2.0]));
+        assert_eq!(p.export.gif_fps, 30);
+        assert_eq!(p.audio.fades(false), (0.0, 30.0));
+        let back = Project::from_json(&serde_json::to_string(&p).unwrap()).unwrap();
+        assert_eq!(back.audio, p.audio);
+    }
+
+    #[test]
+    fn manual_beats_merge_and_toggle() {
+        let detected = [1.0, 2.0, 3.0];
+        let mut a = AudioSettings { beats_manual: vec![2.5], beats_hidden: vec![2.02], ..AudioSettings::default() };
+        assert_eq!(a.merge_beats(&detected), vec![1.0, 2.5, 3.0]);
+        // near a detected beat: hides it; on a manual mark: removes it; elsewhere: adds one
+        assert!(!a.toggle_beat(&detected, 3.03));
+        assert!(!a.toggle_beat(&detected, 2.5));
+        assert!(a.toggle_beat(&detected, 4.0));
+        assert_eq!(a.merge_beats(&detected), vec![1.0, 4.0]);
+        assert_eq!((a.beats_manual.clone(), a.beats_hidden.clone()), (vec![4.0], vec![2.02, 3.03]));
+        // timeline beats include the marks
+        let p = Project { audio: a, src: "[00:00.50]hi".into(), ..Project::default() };
+        assert_eq!(p.audio_beats(&p.timeline(), &detected), vec![1000.0, 4000.0]);
     }
 
     #[test]

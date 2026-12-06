@@ -106,7 +106,7 @@ fn tools() -> Value {
                 "song": {"type": "string", "description": "Path to the song audio/video file"},
                 "title": {"type": "string"},
                 "artist": {"type": "string"},
-                "preset": {"type": "string", "enum": ["clean", "cinematic", "retro-crt", "dreamy", "noir"]},
+                "preset": {"type": "string", "enum": ["clean", "cinematic", "retro-crt", "dreamy", "noir", "vhs-tape", "dream-glass", "hype-pulse"]},
                 "overwrite": {"type": "boolean", "description": "Replace an existing file (default false)"}
             }, "required": ["path"]}
         },

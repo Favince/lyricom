@@ -4,3 +4,5 @@
 *.wav
 .omc/
 AGENTS.md
+android/build/
+android/debug.keystore

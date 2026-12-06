@@ -17,6 +17,8 @@ pub enum Status {
     Rendering(Arc<Progress>),
     Done {
         secs: f64,
+        /// The post-export check: what was verified, or the problems found.
+        check: Option<Result<String, String>>,
     },
     Failed(String),
     Cancelled,
@@ -47,6 +49,65 @@ impl Job {
     }
 }
 
+/// The time / size estimate for the export settings, measured in the background.
+#[derive(Default)]
+pub struct Estimator {
+    /// The project (with its export settings) the last estimate is for.
+    for_project: Option<Project>,
+    rx: Option<Receiver<Result<export::Estimate, String>>>,
+    pub last: Option<Result<export::Estimate, String>>,
+}
+
+impl Estimator {
+    /// Starts a new estimate when `project` changed since the last one; never while a render runs (it would
+    /// slow the render and measure the wrong speed). Call every frame the export settings are shown.
+    pub fn update(&mut self, project: &Project, font: &Font, media: &Arc<Media>, beats: &[f64], ffmpeg: Option<&Path>, busy: bool) {
+        if let Some(rx) = &self.rx {
+            match rx.try_recv() {
+                Ok(r) => {
+                    self.last = Some(r);
+                    self.rx = None;
+                }
+                Err(TryRecvError::Disconnected) => self.rx = None,
+                Err(TryRecvError::Empty) => return,
+            }
+        }
+        if busy || self.for_project.as_ref() == Some(project) {
+            return;
+        }
+        self.for_project = Some(project.clone());
+        let (tx, rx) = channel();
+        let (project, font, media, beats) = (project.clone(), font.clone(), media.clone(), beats.to_vec());
+        let ff = ffmpeg.map_or_else(|| PathBuf::from("ffmpeg"), Path::to_path_buf);
+        std::thread::spawn(move || {
+            let _ = tx.send(export::estimate(&ff, &project, &font, &media, &beats));
+        });
+        self.rx = Some(rx);
+    }
+
+    pub fn pending(&self) -> bool {
+        self.rx.is_some()
+    }
+}
+
+/// "~1m 20s" / "~12 s".
+pub fn fmt_eta(s: f64) -> String {
+    if s >= 60.0 { format!("~{}m {:02}s", (s / 60.0) as u32, (s % 60.0) as u32) } else { format!("~{:.0} s", s.max(1.0)) }
+}
+
+/// One line for the export panels: estimated time and size, and the free space where the file goes. The bool
+/// is true when that space looks too small.
+pub fn estimate_line(est: &export::Estimate, free: Option<u64>) -> (String, bool) {
+    let mut s = format!("Estimated {}  \u{00b7}  ~{}", fmt_eta(est.secs), export::fmt_bytes(est.bytes));
+    let short = free.is_some_and(|f| !export::fits(est.bytes, f));
+    match free {
+        Some(f) if short => s.push_str(&format!("  \u{00b7}  only {} free: not enough space", export::fmt_bytes(f))),
+        Some(f) => s.push_str(&format!("  \u{00b7}  {} free", export::fmt_bytes(f))),
+        None => {}
+    }
+    (s, short)
+}
+
 #[derive(Default)]
 pub struct Queue {
     pub jobs: Vec<Job>,
@@ -55,6 +116,7 @@ pub struct Queue {
     /// Output chosen in the panel for the next job, and the format it was chosen for.
     pub out: Option<PathBuf>,
     pub out_fmt: Option<Format>,
+    pub estimate: Estimator,
     next_id: u64,
 }
 
@@ -137,7 +199,7 @@ impl Queue {
                     Err(TryRecvError::Empty) => None,
                 },
                 Status::Rendering(p) => p.result.lock().unwrap().take().map(|r| match r {
-                    Ok(_) => Status::Done { secs: p.started.elapsed().as_secs_f64() },
+                    Ok(_) => Status::Done { secs: p.started.elapsed().as_secs_f64(), check: p.check.lock().unwrap().take() },
                     Err(e) if p.cancel.load(Ordering::Relaxed) || e.contains("cancelled") => Status::Cancelled,
                     Err(e) => Status::Failed(e),
                 }),
@@ -151,9 +213,9 @@ impl Queue {
             return;
         }
         let Some(j) = self.jobs.iter_mut().find(|j| matches!(j.status, Status::Queued)) else { return };
-        // a PNG sequence needs no ffmpeg (beats are skipped without it), like the CLI
+        // PNG frames need no ffmpeg (beats are skipped without it), like the CLI
         let ffmpeg = ffmpeg.map(Path::to_path_buf);
-        let ff = match (&ffmpeg, j.format().is_sequence()) {
+        let ff = match (&ffmpeg, j.format().is_sequence() || j.format() == Format::Frame) {
             (Some(f), _) => f.clone(),
             (None, true) => PathBuf::from("ffmpeg"),
             (None, false) => {

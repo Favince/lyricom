@@ -21,8 +21,10 @@ when loading: missing fields take their defaults, so older files keep working. P
 | `photos` | array of paths | Memory photos, in order |
 | `photo_clips` | object | Optional visibility intervals, keyed by 0-based photo index. `start_s` and `end_s` are seconds from the start of the video. Photos without intervals use automatic timing. |
 | `photo_gray` | bool | Show photos in black and white |
+| `layers` | array | Visual layers in back-to-front order. Times are seconds from the start of the video. |
 | `cover` | object | `hook`, `line` (0 = auto), `sizes` (`[9:16, 1:1, 4:5]` as bools), `caption` |
-| `export` | object | `format` (`Mp4`, `Mkv`, `WebM`, `Gif`, `PngSeq`, `ProRes`), `with_audio` |
+| `export` | object | `format` (`Mp4`, `Mkv`, `WebM`, `Gif`, `PngSeq`, `ProRes`, `Wav`, `Mp3`, `M4a`, `Frame`), `with_audio`, `gif_fps` (10-30, default 30), `audio_full_song` (audio-only exports: the whole trimmed song instead of the video's length) |
+| `audio` | object | `volume` (0-200 %, default 100), `fade_in_s` / `fade_out_s` (0-30 s; missing = 0.8 / 1.2 s when the look's fade is on), `eq_low_db` / `eq_mid_db` / `eq_high_db` (-12..12 dB at 100 Hz / 1 kHz / 8 kHz), `normalize`, `beats_manual` and `beats_hidden` (song seconds of hand-added beats and of detected beats removed by hand) |
 
 ## Limits
 
@@ -54,9 +56,13 @@ Rendered videos are limited to 30 minutes.
 ```
 
 - `t` is timeline time in ms. With synced lyrics this is song time; without, it starts at 0.
-- `ease` is how the value moves from this key to the next: `Linear`, `Ease` or `Hold`.
+- `ease` is how the value moves from this key to the next. Values are `Linear`, `Ease`, `Hold`, `EaseIn`, `EaseOut`, `Bezier`, `Bounce` and `Elastic`.
 - Params: `Depth`, `Motion`, `Glow`, `Bloom`, `Grain`, `Chroma`, `Scanlines`, `Vignette`, `LightLeak`,
   `Contrast`, `Saturation`, `Warmth`, `Glitch`, `PhotoStrength`, `BeatPulse`.
+
+## Visual layers
+
+Each layer has `content`, `start_s`, `end_s`, `visible`, normalized `x`, `y`, `size` and `opacity`, and an RGB `color`. Content is `{"Text":"…"}`, `{"Photo":0}` (an index into `photos`), `"Rectangle"`, `"Ellipse"`, `"Star"` or `"Heart"`. The `enter`, `exit` and `repeat` motions accept `None`, `Fade`, `Slide` or `Pop`. In and out use `transition_s` and `ease` from the keyframe easing options above.
 
 ## Per-line settings
 

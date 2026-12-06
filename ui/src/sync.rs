@@ -6,6 +6,10 @@ use serde::Deserialize;
 use std::io::Read;
 use std::time::Duration;
 
+// Auto sync (offline Whisper) UI; lives next to the other sync code.
+#[path = "autosync_ui.rs"]
+mod autosync_ui;
+
 pub(super) fn source_lines(src: &str) -> Vec<String> {
     normalize_lrc(src).split('\n').map(str::to_owned).collect()
 }

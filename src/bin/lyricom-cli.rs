@@ -54,7 +54,7 @@ Creates a project. Without --lyrics it uses an original sample text.
   --lyrics <file>      plain or LRC-stamped lyrics
   --song <file>        song audio/video; \"Artist - Title\" file names fill in the names
   --title <T>  --artist <A>
-  --preset <name>      clean, cinematic, retro-crt, dreamy or noir
+  --preset <name>      clean, cinematic, retro-crt, dreamy, noir, vhs-tape, dream-glass or hype-pulse
   --force              replace an existing file";
 
 const HELP_INFO: &str = "lyricom-cli info <project.lyricom> [--json]
@@ -294,7 +294,9 @@ fn new(args: &Args) -> Result<(), String> {
     }
     let lyrics = args.get("--lyrics").map(read_text).transpose()?;
     let preset = match args.get("--preset") {
-        Some(s) => Some(Preset::parse(s).ok_or_else(|| format!("unknown preset '{s}'; use clean, cinematic, retro-crt, dreamy or noir"))?),
+        Some(s) => Some(Preset::parse(s).ok_or_else(|| {
+            format!("unknown preset '{s}'; use clean, cinematic, retro-crt, dreamy, noir, vhs-tape, dream-glass or hype-pulse")
+        })?),
         None => None,
     };
     let song = args.get("--song").map(PathBuf::from);

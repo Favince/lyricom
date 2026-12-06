@@ -1,6 +1,7 @@
 //! Draws preview frames on a worker thread so the window never waits on rendering.
 
 use eframe::egui;
+use lyricom::overlay::Layer;
 use lyricom::project::{Effects, LineFx, PhotoClip};
 use lyricom::render::{Font, FrameParams, Look, Media, Scene, Surface};
 use lyricom::timeline::Timeline;
@@ -49,6 +50,7 @@ pub struct Job {
     pub beats: Arc<Vec<f64>>,
     pub media: Arc<Media>,
     pub photo_clips: BTreeMap<usize, PhotoClip>,
+    pub layers: Vec<Layer>,
     pub video_start: f64,
     pub params: FrameParams,
     pub scale: f32,
@@ -89,6 +91,7 @@ impl Previewer {
                     beats: &job.beats,
                     media: &job.media,
                     photo_clips: Some((&job.photo_clips, job.video_start)),
+                    layers: &job.layers,
                 };
                 s.draw(&job.font, &scene, &job.params);
                 let f = &s.frame;

@@ -1,0 +1,54 @@
+[package]
+name = "lyricom-ui"
+version = "0.1.0"
+edition = "2024"
+description = "Lyricom editor state, logic and panels, shared by the desktop and Android apps"
+license = "MIT"
+publish = false
+build = "build.rs"
+
+[lib]
+name = "lyricom_ui"
+path = "src/lib.rs"
+
+# the desktop app; lives here because the root package cannot depend on this crate (cycle)
+[[bin]]
+name = "lyricom"
+path = "src/main.rs"
+required-features = ["desktop"]
+
+[features]
+default = ["desktop"]
+# desktop shell: editor layout, menu bar, native file dialogs, window integration
+desktop = [
+    "dep:rfd",
+    "dep:arboard",
+    "dep:image",
+    "eframe/accesskit",
+    "eframe/clipboard",
+    "eframe/links",
+    "eframe/wayland",
+    "eframe/x11",
+]
+
+[dependencies]
+lyricom = { path = ".." }
+eframe = { version = "0.37", default-features = false, features = ["default_fonts", "glow"] }
+rodio = { version = "0.20", default-features = false, features = ["wav"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# decodes the logo PNG for the phone home screen
+tiny-skia = "0.11"
+ureq = { version = "2", features = ["json"] }
+url = "2"
+rfd = { version = "0.18", optional = true }
+arboard = { version = "3", optional = true, default-features = false }
+image = { version = "0.25", optional = true, default-features = false, features = ["png"] }
+# project library backups (pure Rust deflate)
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+eframe = { version = "0.37", default-features = false, features = ["default_fonts", "glow", "android-native-activity"] }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"

@@ -1,7 +1,7 @@
 //! Cover text from any OpenAI-compatible chat endpoint (9Router by default).
 
 use serde_json::{Value, json};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 #[derive(Clone, PartialEq)]
@@ -22,20 +22,26 @@ fn settings_path() -> Option<PathBuf> {
 }
 
 impl Config {
+    /// From %APPDATA%\Lyricom\ai.json.
     pub fn load() -> Config {
+        settings_path().map_or_else(Config::default, |p| Config::load_from(&p))
+    }
+
+    /// From a settings file; defaults when it is missing or unreadable.
+    pub fn load_from(path: &Path) -> Config {
         let d = Config::default();
-        let Some(v) = settings_path().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|s| serde_json::from_str::<Value>(&s).ok())
-        else {
+        let Some(v) = std::fs::read_to_string(path).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()) else {
             return d;
         };
         let get = |k: &str, def: &str| v[k].as_str().unwrap_or(def).to_string();
         Config { base_url: get("base_url", &d.base_url), api_key: get("api_key", ""), model: get("model", "") }
     }
 
-    /// Saved in %APPDATA%\Lyricom\ai.json (plain text, this PC only).
-    pub fn save(&self) {
-        let Some(p) = settings_path() else { return };
-        let _ = std::fs::create_dir_all(p.parent().unwrap());
+    /// Saved as plain text (the apps use ai.json in their data folder, on this device only).
+    pub fn save_to(&self, p: &Path) {
+        if let Some(dir) = p.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
         let v = json!({ "base_url": self.base_url, "api_key": self.api_key, "model": self.model });
         let _ = std::fs::write(p, serde_json::to_string_pretty(&v).unwrap());
     }

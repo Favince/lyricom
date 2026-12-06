@@ -1,18 +1,29 @@
-//! The Lyricom editor: menu bar, docked panels, status bar.
+//! The Lyricom editor shared by the desktop and Android apps: [`State`] holds the project and all
+//! editing logic (undo, preview, playback, sync, render queue, settings), and its `panel_*`
+//! methods draw the editor panels into any `egui::Ui`. OS services come through [`Platform`].
+//! The desktop shell (title bar, library, player, inspector, timeline) is [`desktop`], behind
+//! the `desktop` feature.
 
+#[cfg(feature = "desktop")]
+pub mod desktop;
 mod history;
+mod layers;
+mod library;
+pub mod mobile;
 mod panels;
+mod platform;
 mod prefs;
 mod preview;
 mod queue;
 mod sync;
-mod theme;
+pub mod theme;
 mod timeline;
 
+pub use platform::{Insets, PickKind, Platform};
+
 use eframe::egui::{self, Color32, Id, Key, KeyboardShortcut, Modifiers, RichText, Vec2};
-use egui_dock::{DockArea, DockState, NodeIndex, TabViewer};
 use history::History;
-use lyricom::export::{self, SongInfo};
+use lyricom::export::{self, Format, SongInfo};
 use lyricom::project::{self, Param, Project, SongClip, Track};
 use lyricom::render::{Font, Media, Scene, Stepper};
 use lyricom::timeline::Timeline;
@@ -29,56 +40,64 @@ use std::time::{Duration, Instant};
 use sync::{LyricsMatch, LyricsQuery, TrackLink};
 use theme::*;
 
+/// Places a shell can bring to the front: the asset library tabs, the project tabs of the
+/// inspector, and the export dialog.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Tab {
-    Project,
+    Media,
     Lyrics,
-    Viewer,
-    Timeline,
-    Properties,
+    Text,
+    Layers,
     Effects,
+    Camera,
     Cover,
-    Queue,
+    Basic,
+    Look,
+    Animation,
+    Export,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 8] =
-        [Tab::Project, Tab::Lyrics, Tab::Viewer, Tab::Timeline, Tab::Properties, Tab::Effects, Tab::Cover, Tab::Queue];
+    /// The asset library tabs, top to bottom.
+    pub const LIBRARY: [Tab; 7] = [Tab::Media, Tab::Lyrics, Tab::Text, Tab::Layers, Tab::Effects, Tab::Camera, Tab::Cover];
+    /// The inspector tabs shown when nothing is selected.
+    pub const PROJECT: [Tab; 3] = [Tab::Basic, Tab::Look, Tab::Animation];
 
     pub fn label(self) -> &'static str {
         match self {
-            Tab::Project => "Song & Media",
+            Tab::Media => "Media",
             Tab::Lyrics => "Lyrics",
-            Tab::Viewer => "Composition",
-            Tab::Timeline => "Timeline",
-            Tab::Properties => "Inspector",
-            Tab::Effects => "Effects & Presets",
+            Tab::Text => "Text",
+            Tab::Layers => "Layers",
+            Tab::Effects => "Effects",
+            Tab::Camera => "Camera",
             Tab::Cover => "Cover",
-            Tab::Queue => "Render Queue",
+            Tab::Basic => "Basic",
+            Tab::Look => "Look",
+            Tab::Animation => "Animation",
+            Tab::Export => "Export",
         }
     }
 
+    pub fn is_library(self) -> bool {
+        Tab::LIBRARY.contains(&self)
+    }
+
+    /// `--panel` names: the tab labels, plus the panel names of earlier versions.
     fn parse(s: &str) -> Option<Tab> {
         let k = s.to_ascii_lowercase();
-        match k.as_str() {
-            "project" => return Some(Tab::Project),
-            "viewer" => return Some(Tab::Viewer),
-            "properties" => return Some(Tab::Properties),
-            _ => {}
-        }
-        Tab::ALL.into_iter().find(|t| t.label().to_ascii_lowercase().starts_with(&k))
+        let old = match k.as_str() {
+            "project" | "song" | "photos" => Some(Tab::Media),
+            "properties" | "inspector" | "typing" => Some(Tab::Basic),
+            "presets" => Some(Tab::Effects),
+            "queue" | "render" => Some(Tab::Export),
+            "keyframes" => Some(Tab::Animation),
+            _ => None,
+        };
+        old.or_else(|| {
+            [Tab::LIBRARY.as_slice(), &Tab::PROJECT, &[Tab::Export]].concat().into_iter().find(|t| t.label().to_ascii_lowercase() == k)
+        })
     }
-}
-
-fn default_dock() -> DockState<Tab> {
-    let mut d = DockState::new(vec![Tab::Viewer]);
-    let s = d.main_surface_mut();
-    let [top, _] = s.split_below(NodeIndex::root(), 0.65, vec![Tab::Timeline]);
-    let [center, left] = s.split_left(top, 0.255, vec![Tab::Project]);
-    s.split_below(left, 0.39, vec![Tab::Lyrics]);
-    let [_, right] = s.split_right(center, 0.64, vec![Tab::Properties]);
-    s.split_below(right, 0.55, vec![Tab::Effects, Tab::Cover, Tab::Queue]);
-    d
 }
 
 /// Command-line options: a project to open, plus a few switches used for screenshots.
@@ -134,6 +153,7 @@ enum Msg {
     Photos((Vec<PathBuf>, bool), Media, Vec<String>),
     Models(Result<Vec<String>, String>),
     Cover(Result<ai::CoverText, String>),
+    Lib(library::LibMsg),
 }
 
 /// What to do once unsaved changes are dealt with.
@@ -142,6 +162,30 @@ enum After {
     New,
     Open(Option<PathBuf>),
     Exit,
+    /// The desktop start screen.
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+    Home,
+}
+
+/// What the open file picker's answer is for.
+enum Pending {
+    Song,
+    Lyrics,
+    Photos,
+    Open,
+    /// Save the project there, then run the action that waited for the save.
+    SaveAs(Option<After>),
+    Covers,
+    /// A folder for the backup zip of this library project (all projects when None).
+    Backup(Option<String>),
+    /// A backup zip to restore.
+    Restore,
+    /// Export output for `fmt`; `add` puts the job in the queue once chosen.
+    Output {
+        fmt: Format,
+        name: String,
+        add: bool,
+    },
 }
 
 /// Inputs the timeline is built from; it is rebuilt only when these change.
@@ -163,8 +207,13 @@ pub fn fmt_time(ms: f64) -> String {
     format!("{:02}:{:02}.{:02}", cs / 6000, cs / 100 % 60, cs % 100)
 }
 
+/// The open project and everything the editor knows about it. A shell calls
+/// [`State::begin_frame`], draws panels with the `panel_*` methods, then [`State::end_frame`].
 pub struct State {
     ctx: egui::Context,
+    platform: Arc<dyn Platform>,
+    /// A file picker is open; its answer goes to this.
+    picking: Option<Pending>,
     pub project: Project,
     path: Option<PathBuf>,
     /// The project as last saved or opened, for the unsaved-changes dot.
@@ -195,6 +244,8 @@ pub struct State {
     quality: Quality,
     playing: bool,
     loop_on: bool,
+    /// Play the preview without the song (the phone's audio layer eye).
+    mute_preview: bool,
     pos: f64,
     play_started: Instant,
     t_origin: f64,
@@ -214,6 +265,7 @@ pub struct State {
 
     /// Selected lyric line (code line index).
     sel_line: Option<usize>,
+    sel_layer: Option<usize>,
     /// Selected keyframe: (track index, key index).
     sel_key: Option<(usize, usize)>,
     key_drag: Option<(usize, usize)>,
@@ -221,6 +273,14 @@ pub struct State {
     sel_media: Option<timeline::MediaClip>,
     media_drag: Option<timeline::MediaDrag>,
     snap_beats: bool,
+    /// The animatable value last edited, for the timeline's add-keyframe button.
+    last_param: Option<Param>,
+    /// Photo visibility to restore when the photo track is shown again (None: not hidden).
+    hidden_photos: Option<f32>,
+    /// Small photo thumbnails by photo index, for the media library and timeline.
+    photo_thumbs: (usize, Vec<Option<egui::TextureHandle>>),
+    /// Preset thumbnails drawn by the renderer, and what they were drawn from.
+    preset_thumbs: (usize, Vec<Option<egui::TextureHandle>>),
     /// Visible timeline range (start ms, length ms); None fits the whole video.
     tl_view: Option<(f64, f64)>,
     tl_vscroll: f32,
@@ -230,6 +290,7 @@ pub struct State {
     cover_tex: Option<egui::TextureHandle>,
     cover_key: Option<(lyricom::cover::Spec, usize, usize)>,
     ai: ai::Config,
+    ai_path: Option<PathBuf>,
     ai_models: Vec<String>,
     ai_busy: bool,
 
@@ -242,23 +303,31 @@ pub struct State {
     show_about: bool,
     title: String,
     focus_tab: Option<Tab>,
+    /// Project library: autosave target, recovery, home screen state.
+    lib: library::LibState,
 }
 
 impl State {
-    fn new(ctx: &egui::Context, args: &Args) -> State {
+    /// Opens `args.open` (or a new project) and applies the other `args`.
+    pub fn new(ctx: &egui::Context, platform: Arc<dyn Platform>, args: &Args) -> State {
         let (font, mut status) = match Font::load() {
             Ok(f) => (Some(Arc::new(f)), String::new()),
             Err(e) => (None, e),
         };
-        let ffmpeg = export::find_ffmpeg();
+        let ffmpeg = platform.ffmpeg();
         if ffmpeg.is_none() && status.is_empty() {
             status = "ffmpeg not found. Install it with: winget install Gyan.FFmpeg".into();
         }
-        let prefs = Prefs::load();
+        let data_dir = platform.data_dir();
+        let prefs = Prefs::load(data_dir.as_ref().map(|d| d.join("prefs.json")));
+        let ai_path = data_dir.as_ref().map(|d| d.join("ai.json"));
+        let lib = library::LibState::new(data_dir);
         let project = Project::default();
         let (tx, rx) = channel();
         let mut st = State {
             ctx: ctx.clone(),
+            platform,
+            picking: None,
             saved: project.clone(),
             hist: History::new(&project),
             tl: Arc::new(project.timeline()),
@@ -283,6 +352,7 @@ impl State {
             texture: None,
             playing: false,
             loop_on: false,
+            mute_preview: false,
             pos: 0.0,
             play_started: Instant::now(),
             t_origin: 0.0,
@@ -300,18 +370,24 @@ impl State {
             lyrics_source_start_s: 0.0,
             lyrics_lookup_notice: String::new(),
             sel_line: None,
+            sel_layer: None,
             sel_key: None,
             key_drag: None,
             lyric_drag: None,
             sel_media: None,
             media_drag: None,
             snap_beats: false,
+            last_param: None,
+            hidden_photos: None,
+            photo_thumbs: (0, Vec::new()),
+            preset_thumbs: (0, Vec::new()),
             tl_view: None,
             tl_vscroll: 0.0,
             queue: Queue::default(),
             cover_tex: None,
             cover_key: None,
-            ai: ai::Config::load(),
+            ai: ai_path.as_deref().map_or_else(ai::Config::default, ai::Config::load_from),
+            ai_path,
             ai_models: Vec::new(),
             ai_busy: false,
             status,
@@ -323,11 +399,13 @@ impl State {
             show_about: false,
             title: String::new(),
             focus_tab: args.panel.as_deref().and_then(Tab::parse),
+            lib,
         };
         match &args.open {
             Some(p) => st.open_path(p.clone()),
             None => st.new_project(),
         }
+        st.lib_start();
         if let Some(n) = args.select_line {
             st.sel_line = Some(n.saturating_sub(1));
         }
@@ -376,8 +454,13 @@ impl State {
     fn select_media(&mut self, clip: timeline::MediaClip) {
         self.sel_line = None;
         self.sel_key = None;
-        self.sel_media = Some(clip);
-        self.focus_tab = Some(Tab::Properties);
+        if let timeline::MediaClip::Layer(i) = clip {
+            self.sel_media = None;
+            self.sel_layer = Some(i);
+            self.focus_tab = Some(Tab::Layers);
+        } else {
+            self.sel_media = Some(clip);
+        }
     }
 
     fn set_audio_clip(&mut self, clip: SongClip, discrete: bool) {
@@ -397,6 +480,7 @@ impl State {
             beats: &self.beats,
             media: &self.media,
             photo_clips: Some((&self.project.photo_clips, self.project.video_start(&self.tl))),
+            layers: &self.project.layers,
         };
         self.stepper.settle(font, &scene, self.pos, r.cam);
     }
@@ -432,6 +516,7 @@ impl State {
                     Ok(()) => sink.append(dec.take_duration(duration).delay(delay)),
                     Err(_) => sink.append(dec.skip_duration(at).take_duration(duration).delay(delay)),
                 }
+                sink.set_volume(self.project.audio.volume / 100.0);
                 self.sink = Some(sink);
                 true
             }
@@ -448,6 +533,68 @@ impl State {
         }
     }
 
+    /// Preview volume at timeline time `t`: the song volume and the export's fades (EQ and normalize are
+    /// export-only).
+    fn preview_gain(&self, t: f64) -> f32 {
+        let a = &self.project.audio;
+        let (start, end) = self.span();
+        let (fade_in, fade_out) = a.fades(self.project.look.fade);
+        a.volume / 100.0 * lyricom::audio::fade_gain((t - start) / 1000.0, (end - start) / 1000.0, fade_in, fade_out)
+    }
+
+    /// Song second under the playhead, when it is inside the audio clip.
+    fn playhead_song_s(&self) -> Option<f64> {
+        let c = self.audio_clip()?;
+        let s = c.in_s + (self.now_t() - self.project.video_start(&self.tl)) / 1000.0 - c.start_s;
+        (c.in_s..=c.out_s).contains(&s).then_some(s)
+    }
+
+    /// Adds a beat mark at the playhead, or removes the beat that is there (B, or the beat button).
+    pub fn toggle_beat_mark(&mut self) {
+        let (Some(s), Some(song)) = (self.playhead_song_s(), self.song_info()) else {
+            self.status = "Move the playhead over the song to mark a beat.".into();
+            return;
+        };
+        let detected = song.onsets.clone();
+        let added = self.project.audio.toggle_beat(&detected, s);
+        self.discrete = true;
+        self.status = format!("Beat {} at {}", if added { "added" } else { "removed" }, fmt_time(s * 1000.0));
+    }
+
+    /// Hand-placed beats and hidden detected beats, for the panels.
+    pub fn beat_mark_counts(&self) -> (usize, usize) {
+        (self.project.audio.beats_manual.len(), self.project.audio.beats_hidden.len())
+    }
+
+    pub fn clear_beat_marks(&mut self) {
+        self.project.audio.beats_manual.clear();
+        self.project.audio.beats_hidden.clear();
+        self.discrete = true;
+    }
+
+    /// Keeps the export estimate current (call while the export settings are shown) and returns the line to
+    /// show plus whether the free space looks too small.
+    pub fn export_estimate(&mut self) -> Option<(String, bool)> {
+        let font = self.font.clone()?;
+        let mut p = self.project.clone();
+        p.export.frame_ms = 0.0;
+        let beats = self.beats.clone();
+        let busy = self.queue.active();
+        self.queue.estimate.update(&p, &font, &self.media, &beats, self.ffmpeg.as_deref(), busy);
+        match &self.queue.estimate.last {
+            Some(Ok(e)) => {
+                let dir = match (&self.queue.out, self.project_dir()) {
+                    (Some(o), _) => o.parent().map(PathBuf::from),
+                    (None, Some(d)) => Some(d),
+                    (None, None) => self.platform.data_dir().or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from)),
+                };
+                Some(queue::estimate_line(e, dir.as_deref().and_then(export::free_space)))
+            }
+            Some(Err(e)) => Some((format!("No estimate: {e}"), false)),
+            None => self.queue.estimate.pending().then(|| ("Estimating\u{2026}".to_string(), false)),
+        }
+    }
+
     fn play(&mut self) {
         if self.tap.is_some() || self.font.is_none() {
             return;
@@ -459,7 +606,7 @@ impl State {
         self.settle_camera();
         self.playing = true;
         self.t_origin = self.pos;
-        if let Some(c) = self.audio_clip() {
+        if let Some(c) = self.audio_clip().filter(|_| !self.mute_preview) {
             let elapsed = (self.pos - start) / 1000.0 - c.start_s;
             let at = c.in_s + elapsed.max(0.0);
             if at < c.out_s {
@@ -492,6 +639,19 @@ impl State {
         if was {
             self.play();
         }
+    }
+
+    /// Jumps the playhead to the previous / next lyric start (or the ends of the video).
+    pub fn jump_line(&mut self, forward: bool) {
+        let (start, end) = self.editor_span();
+        let now = self.now_t();
+        let starts = self.tl.cues.iter().map(|&i| self.tl.line_starts[i]);
+        let t = if forward {
+            starts.filter(|&t| t > now + 1.0).fold(end, f64::min)
+        } else {
+            starts.filter(|&t| t < now - 250.0).fold(start, f64::max)
+        };
+        self.seek(t);
     }
 
     // ---- tap sync ----
@@ -567,7 +727,10 @@ impl State {
     }
 
     fn import_lyrics(&mut self) {
-        let Some(path) = rfd::FileDialog::new().add_filter("Lyrics", &["lrc", "txt"]).pick_file() else { return };
+        self.request(Pending::Lyrics, PickKind::Lyrics);
+    }
+
+    fn read_lyrics(&mut self, path: PathBuf) {
         match std::fs::read_to_string(&path) {
             Ok(text) if !text.trim().is_empty() => {
                 self.replace_lyrics(text.trim_start_matches('\u{feff}').into());
@@ -705,11 +868,13 @@ impl State {
     fn load_project(&mut self, p: Project, path: Option<PathBuf>) {
         self.pause_playback();
         self.finish_tap();
+        self.cancel_project_autosync();
         self.project = p;
         self.saved = self.project.clone();
         self.hist.reset(&self.project);
         self.path = path;
         self.sel_line = None;
+        self.sel_layer = None;
         self.sel_key = None;
         self.key_drag = None;
         self.lyric_drag = None;
@@ -724,6 +889,8 @@ impl State {
         self.refresh();
         self.pos = self.span().0;
         self.settle_camera();
+        let path = self.path.clone();
+        self.lib_bind(path.as_deref());
     }
 
     fn new_project(&mut self) {
@@ -740,53 +907,131 @@ impl State {
         match Project::load(&path) {
             Ok(p) => {
                 self.load_project(p, Some(path.clone()));
-                self.prefs.push_recent(&path);
-                self.prefs.save();
+                // library projects are listed on the home screen instead
+                if !self.is_lib_file(&path) {
+                    self.prefs.push_recent(&path);
+                    self.prefs.save();
+                }
                 self.status = format!("Opened {}", path.display());
             }
             Err(e) => self.status = e,
         }
     }
 
+    /// Folder of the open project, where dialogs start.
+    fn project_dir(&self) -> Option<PathBuf> {
+        self.path.as_ref().filter(|p| !self.is_lib_file(p)).and_then(|p| p.parent()).map(PathBuf::from)
+    }
+
+    /// Opens a file picker whose answer goes to `pending` (see `picked`). Ignored while one is open.
+    fn request(&mut self, pending: Pending, kind: PickKind) {
+        if self.picking.is_some() {
+            return;
+        }
+        self.picking = Some(pending);
+        self.platform.pick(kind);
+    }
+
+    fn picked(&mut self, pending: Pending, paths: Vec<PathBuf>) {
+        let first = paths.first().cloned();
+        match (pending, first) {
+            (Pending::Photos, Some(_)) => {
+                self.project.photos.extend(paths);
+                self.discrete = true;
+            }
+            (Pending::Song, Some(p)) => self.set_song(p),
+            (Pending::Lyrics, Some(p)) => self.read_lyrics(p),
+            (Pending::Open, Some(p)) => self.open_path(p),
+            (Pending::SaveAs(after), Some(p)) => {
+                if self.save_to(p)
+                    && let Some(after) = after
+                {
+                    self.run_after(after);
+                }
+            }
+            (Pending::Covers, Some(dir)) => self.write_covers(&dir),
+            (Pending::Backup(id), Some(dir)) => self.write_backup(id, dir),
+            (Pending::Restore, Some(zip)) => self.read_backup(zip),
+            (Pending::Output { fmt, name, add }, Some(p)) => {
+                let out = if fmt.is_sequence() { p.join(format!("{name}-frames")) } else { p };
+                self.queue.out = Some(out);
+                self.queue.out_fmt = Some(fmt);
+                if add {
+                    self.add_to_queue();
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn open_dialog(&mut self) {
-        let mut d = rfd::FileDialog::new().add_filter("Lyricom project (*.lyricom)", &[project::EXT]);
-        if let Some(dir) = self.path.as_ref().and_then(|p| p.parent()) {
-            d = d.set_directory(dir);
-        }
-        if let Some(p) = d.pick_file() {
-            self.open_path(p);
-        }
+        self.request(Pending::Open, PickKind::OpenProject { dir: self.project_dir() });
     }
 
-    fn save(&mut self) -> bool {
+    fn save(&mut self) {
+        self.save_then(None);
+    }
+
+    /// Saves (asking where when the project has no file yet), then runs `after` if that worked.
+    fn save_then(&mut self, after: Option<After>) {
         match self.path.clone() {
-            Some(p) => self.save_to(p),
-            None => self.save_as(),
+            Some(p) => {
+                if self.save_to(p)
+                    && let Some(after) = after
+                {
+                    self.run_after(after);
+                }
+            }
+            // a project without a file is saved into the library (asked where when there is none)
+            None => match self.lib_save_target() {
+                Some(p) => {
+                    if self.save_to(p)
+                        && let Some(after) = after
+                    {
+                        self.run_after(after);
+                    }
+                }
+                None => self.save_as_then(after),
+            },
         }
     }
 
-    fn save_as(&mut self) -> bool {
+    fn save_as(&mut self) {
+        self.save_as_then(None);
+    }
+
+    fn save_as_then(&mut self, after: Option<After>) {
         let name = format!("{}.{}", export::slug(&self.project.look.title), project::EXT);
-        let mut d = rfd::FileDialog::new().add_filter("Lyricom project (*.lyricom)", &[project::EXT]).set_file_name(name);
-        if let Some(dir) = self.path.as_ref().and_then(|p| p.parent()) {
-            d = d.set_directory(dir);
-        }
-        match d.save_file() {
-            Some(p) => self.save_to(p),
-            None => false,
-        }
+        self.request(Pending::SaveAs(after), PickKind::SaveProject { dir: self.project_dir(), name });
     }
 
     fn save_to(&mut self, mut path: PathBuf) -> bool {
         if path.extension().is_none_or(|e| !e.eq_ignore_ascii_case(project::EXT)) {
             path.set_extension(project::EXT);
         }
-        match self.project.save(&path) {
+        // into the library: the entry's own write (media copies, version, thumbnail); elsewhere:
+        // the file, and the library copy of a bound project follows
+        let in_lib = self.is_lib_file(&path);
+        let res = if in_lib {
+            self.lib_save()
+        } else {
+            self.project.save(&path).map(|()| {
+                let _ = self.lib_save();
+            })
+        };
+        match res {
             Ok(()) => {
                 self.saved = self.project.clone();
-                self.prefs.push_recent(&path);
-                self.prefs.save();
-                self.status = format!("Saved {}", path.display());
+                if in_lib {
+                    self.status = format!(
+                        "Saved {}",
+                        if self.project.look.title.trim().is_empty() { "Untitled" } else { self.project.look.title.trim() }
+                    );
+                } else {
+                    self.prefs.push_recent(&path);
+                    self.prefs.save();
+                    self.status = format!("Saved {}", path.display());
+                }
                 self.path = Some(path);
                 true
             }
@@ -820,16 +1065,15 @@ impl State {
                 self.allow_close = true;
                 self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
+            After::Home => self.go_home(),
         }
     }
 
     fn import_song(&mut self) {
-        let Some(path) = rfd::FileDialog::new()
-            .add_filter("Audio / video", &["mp3", "mp4", "m4a", "wav", "flac", "ogg", "aac", "mkv", "webm", "mov"])
-            .pick_file()
-        else {
-            return;
-        };
+        self.request(Pending::Song, PickKind::Song);
+    }
+
+    fn set_song(&mut self, path: PathBuf) {
         let old = Project::create(None, self.project.song.clone(), None, None, None);
         let named = Project::create(None, Some(path.clone()), None, None, None);
         if self.project.look.title.is_empty() || self.project.look.title == old.look.title {
@@ -850,31 +1094,57 @@ impl State {
     }
 
     fn add_photos(&mut self) {
-        let Some(paths) = rfd::FileDialog::new().add_filter("Photos", &["jpg", "jpeg", "png", "webp"]).pick_files() else { return };
-        self.project.photos.extend(paths);
-        self.discrete = true;
+        self.request(Pending::Photos, PickKind::Photos);
+    }
+
+    fn cover_sizes(&self) -> Vec<lyricom::cover::Size> {
+        lyricom::cover::Size::ALL.into_iter().zip(self.project.cover.sizes).filter(|(_, on)| *on).map(|(s, _)| s).collect()
     }
 
     fn save_covers(&mut self) {
+        if self.font.is_none() {
+            return;
+        }
+        if self.cover_sizes().is_empty() {
+            self.status = "Tick at least one cover size.".into();
+            return;
+        }
+        self.request(Pending::Covers, PickKind::Folder { dir: None, title: "Folder for the cover images".into() });
+    }
+
+    fn write_covers(&mut self, dir: &std::path::Path) {
         let Some(font) = self.font.clone() else { return };
-        let sizes: Vec<lyricom::cover::Size> =
-            lyricom::cover::Size::ALL.into_iter().zip(self.project.cover.sizes).filter(|(_, on)| *on).map(|(s, _)| s).collect();
+        let sizes = self.cover_sizes();
         if sizes.is_empty() {
             self.status = "Tick at least one cover size.".into();
             return;
         }
-        let Some(dir) = rfd::FileDialog::new().set_title("Folder for the cover images").pick_folder() else { return };
-        self.status = match export::save_covers(&self.project, &font, &dir, &sizes) {
+        self.status = match export::save_covers(&self.project, &font, dir, &sizes) {
             Ok(files) => {
+                // the desktop keeps them where they are; Android copies them into the gallery
+                let saved: Result<Vec<PathBuf>, String> = files.iter().map(|f| self.platform.save_to_gallery(f)).collect();
                 let names: Vec<String> = files.iter().filter_map(|f| f.file_name()).map(|n| n.to_string_lossy().to_string()).collect();
-                format!("Saved to {}: {}", dir.display(), names.join(", "))
+                let gallery = saved.as_ref().map_or(0, |s| s.iter().zip(&files).filter(|(s, f)| s != f).count());
+                if let Err(e) = saved {
+                    format!("Could not save the covers to the gallery: {e}")
+                } else if gallery > 0 {
+                    format!("Saved {gallery} cover image(s) to the gallery.")
+                } else {
+                    format!("Saved to {}: {}", dir.display(), names.join(", "))
+                }
             }
             Err(e) => e,
         };
     }
 
+    fn save_ai(&self) {
+        if let Some(p) = &self.ai_path {
+            self.ai.save_to(p);
+        }
+    }
+
     fn ai_fetch_models(&mut self) {
-        self.ai.save();
+        self.save_ai();
         let (cfg, tx) = (self.ai.clone(), self.tx.clone());
         self.ai_busy = true;
         std::thread::spawn(move || {
@@ -883,7 +1153,7 @@ impl State {
     }
 
     fn ai_write_cover(&mut self) {
-        self.ai.save();
+        self.save_ai();
         let (cfg, tx) = (self.ai.clone(), self.tx.clone());
         let code: String = self.tl.text.iter().collect();
         let (title, artist) = (self.project.look.title.clone(), self.project.look.artist.clone());
@@ -996,8 +1266,16 @@ impl State {
         if let Some(font) = &mut self.font {
             let spec = self.project.cover_spec();
             let prepared = &mut self.prepared;
-            let missing: Vec<char> =
-                self.tl.text.iter().copied().chain(self.project.look.chars()).chain(spec.chars()).filter(|c| prepared.insert(*c)).collect();
+            let missing: Vec<char> = self
+                .tl
+                .text
+                .iter()
+                .copied()
+                .chain(self.project.look.chars())
+                .chain(self.project.layers.iter().flat_map(|layer| layer.chars()))
+                .chain(spec.chars())
+                .filter(|c| prepared.insert(*c))
+                .collect();
             if !missing.is_empty() {
                 Arc::make_mut(font).prepare(missing.into_iter());
             }
@@ -1063,6 +1341,12 @@ impl State {
     }
 
     fn poll(&mut self) {
+        if self.picking.is_some()
+            && let Some(paths) = self.platform.poll_pick()
+            && let Some(pending) = self.picking.take()
+        {
+            self.picked(pending, paths);
+        }
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
                 Msg::Song(path, r) => {
@@ -1107,7 +1391,7 @@ impl State {
                     }
                     self.status = format!("{} models available.", models.len());
                     self.ai_models = models;
-                    self.ai.save();
+                    self.save_ai();
                 }
                 Msg::Cover(Ok(c)) => {
                     self.ai_busy = false;
@@ -1122,6 +1406,7 @@ impl State {
                     self.discrete = true;
                     self.status = "AI filled the cover. Edit anything, then Save cover images.".into();
                 }
+                Msg::Lib(m) => self.lib_msg(m),
                 Msg::Models(Err(e)) | Msg::Cover(Err(e)) => {
                     self.ai_busy = false;
                     self.status = e;
@@ -1196,8 +1481,14 @@ impl State {
             beats: &self.beats,
             media: &self.media,
             photo_clips: Some((&self.project.photo_clips, self.project.video_start(&self.tl))),
+            layers: &self.project.layers,
         };
         let params = self.stepper.step(font, &scene, t, dt, true, r.cam, blink).with_fade(fade);
+        if self.playing
+            && let Some(sink) = &self.sink
+        {
+            sink.set_volume(self.preview_gain(t));
+        }
         if self.preview.busy || (!self.preview.dirty && self.preview.last == Some(params)) {
             return;
         }
@@ -1210,6 +1501,7 @@ impl State {
             beats: self.beats.clone(),
             media: self.media.clone(),
             photo_clips: self.project.photo_clips.clone(),
+            layers: self.project.layers.clone(),
             video_start: self.project.video_start(&self.tl),
             params,
             scale: self.quality.scale(),
@@ -1258,6 +1550,9 @@ impl State {
             if pressed(Modifiers::NONE, Key::Space) {
                 self.toggle_play();
             }
+            if pressed(Modifiers::NONE, Key::B) {
+                self.toggle_beat_mark();
+            }
             for (m, step) in [(Modifiers::SHIFT, 100.0), (Modifiers::NONE, 2000.0)] {
                 if pressed(m, Key::ArrowLeft) {
                     self.seek(self.now_t() - step);
@@ -1281,7 +1576,15 @@ impl State {
         }
     }
 
-    fn undo(&mut self) {
+    pub fn can_undo(&self) -> bool {
+        self.hist.can_undo(&self.project)
+    }
+
+    pub fn can_redo(&self) -> bool {
+        self.hist.can_redo()
+    }
+
+    pub fn undo(&mut self) {
         if self.hist.undo(&mut self.project) {
             self.pause_playback();
             self.sel_key = None;
@@ -1293,7 +1596,7 @@ impl State {
         }
     }
 
-    fn redo(&mut self) {
+    pub fn redo(&mut self) {
         if self.hist.redo(&mut self.project) {
             self.pause_playback();
             self.sel_key = None;
@@ -1308,213 +1611,74 @@ impl State {
     fn add_to_queue(&mut self) {
         let out = match self.queue.out.clone() {
             Some(o) if self.queue.out_fmt == Some(self.project.export.format) => o,
-            _ => match self.pick_output() {
-                Some(o) => o,
-                None => return,
-            },
+            _ => {
+                self.pick_output(true);
+                return;
+            }
         };
         let media =
             (self.media_key == (self.project.photos.clone(), self.project.photo_gray) && !self.photos_loading).then(|| self.media.clone());
         let beats = self.song_info().is_some().then(|| self.beats.to_vec());
-        self.queue.add(self.project.clone(), out, media, beats);
+        let mut project = self.project.clone();
+        // a still frame is the one at the playhead
+        project.export.frame_ms = self.now_t();
+        self.queue.add(project, out, media, beats);
         self.queue.out = None;
         self.status = "Added to the render queue.".into();
-        self.focus_tab = Some(Tab::Queue);
+        self.focus_tab = Some(Tab::Export);
     }
 
-    /// Asks where the render goes: a file, or a folder for a PNG sequence.
-    fn pick_output(&mut self) -> Option<PathBuf> {
+    /// Asks where the render goes: a file, or a folder for a PNG sequence. With `add`, the job
+    /// joins the queue once the output is chosen.
+    fn pick_output(&mut self, add: bool) {
         let fmt = self.project.export.format;
         let name = export::slug(&self.project.look.title);
-        let mut d = rfd::FileDialog::new();
-        if let Some(dir) = self.path.as_ref().and_then(|p| p.parent()) {
-            d = d.set_directory(dir);
-        }
-        let out = if fmt.is_sequence() {
-            d.set_title("Folder for the PNG frames").pick_folder().map(|f| f.join(format!("{name}-frames")))
+        let dir = self.project_dir();
+        let kind = if fmt.is_sequence() {
+            PickKind::Folder { dir, title: "Folder for the PNG frames".into() }
         } else {
             let ext = fmt.ext();
-            d.set_file_name(format!("{name}.{ext}")).add_filter(ext.to_uppercase(), &[ext]).save_file()
-        }?;
-        self.queue.out = Some(out.clone());
-        self.queue.out_fmt = Some(fmt);
-        Some(out)
+            PickKind::SaveFile { dir, name: format!("{name}.{ext}"), ext: ext.into() }
+        };
+        self.request(Pending::Output { fmt, name, add }, kind);
     }
 
-    // ---- end of frame ----
+    // ---- frame ----
 
-    fn after_frame(&mut self, ctx: &egui::Context) {
-        if self.hist.track(&self.project) {
-            self.refresh();
+    /// Call first every frame, before any panel: takes in background results and picker
+    /// answers, advances the render queue, handles shortcuts and the preview frame.
+    pub fn begin_frame(&mut self, ctx: &egui::Context) {
+        self.poll();
+        if let Some(font) = self.font.clone() {
+            self.queue.tick(&font, self.ffmpeg.as_deref());
         }
-        let pointer_down = ctx.input(|i| i.pointer.any_down());
-        self.hist.settle(&self.project, pointer_down, std::mem::take(&mut self.discrete));
-        if !self.hist.pending(&self.project) {
-            let (w, f) = (&self.project.look.watermark, &self.project.look.file_name);
-            if *w != self.prefs.watermark || Some(f) != self.prefs.file_name.as_ref() {
-                self.prefs.watermark = w.clone();
-                self.prefs.file_name = Some(f.clone());
-                self.prefs.save();
+        self.shortcuts(ctx);
+        self.step_preview();
+    }
+
+    /// Call last every frame, after the panels: dialogs, undo steps, settings, window title.
+    pub fn end_frame(&mut self, ctx: &egui::Context) {
+        self.modals(ctx);
+        self.after_frame(ctx);
+    }
+
+    /// Call when the app closes: stops audio, ends the library session (a normal exit offers no
+    /// recovery next time) and deletes the preview WAVs this process decoded (tens of MB each).
+    pub fn on_exit(&mut self) {
+        self.stop_audio();
+        self.lib_end();
+        let prefix = format!("lyricom_preview_{}_", std::process::id());
+        let Ok(dir) = std::fs::read_dir(self.platform.temp_dir()) else { return };
+        for e in dir.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if name.starts_with(&prefix) && name.ends_with(".wav") {
+                let _ = std::fs::remove_file(e.path());
             }
         }
-        if self.quality.index() != self.prefs.quality {
-            self.prefs.quality = self.quality.index();
-            self.prefs.save();
-        }
-
-        let name =
-            self.path.as_ref().and_then(|p| p.file_name()).map_or_else(|| "Untitled".to_string(), |n| n.to_string_lossy().to_string());
-        let title = format!("{name}{} - Lyricom", if self.dirty() { " \u{2022}" } else { "" });
-        if title != self.title {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
-            self.title = title;
-        }
-
-        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close && (self.dirty() || self.queue.active()) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.confirm = Some(After::Exit);
-        }
-
-        let busy = self.playing
-            || self.tap.is_some()
-            || self.queue.active()
-            || self.ai_busy
-            || self.lyrics_lookup.is_some()
-            || self.photos_loading
-            || self.analyzing.is_some()
-            || self.preview.busy;
-        if busy {
-            ctx.request_repaint();
-        } else {
-            ctx.request_repaint_after(Duration::from_millis(150));
-        }
     }
 
-    // ---- chrome ----
-
-    fn menu_bar(&mut self, ui: &mut egui::Ui, dock: &mut DockState<Tab>) {
-        egui::MenuBar::new().ui(ui, |ui| {
-            ui.label(RichText::new("LYRICOM").strong().color(Color32::WHITE).size(12.5).extra_letter_spacing(3.0));
-            ui.add_space(8.0);
-            ui.menu_button("File", |ui| {
-                ui.set_min_width(220.0);
-                if item(ui, "New", "Ctrl+N") {
-                    self.guard(After::New);
-                }
-                if item(ui, "Open...", "Ctrl+O") {
-                    self.guard(After::Open(None));
-                }
-                ui.add_enabled_ui(!self.prefs.recent.is_empty(), |ui| {
-                    ui.menu_button("Open Recent", |ui| {
-                        for p in self.prefs.recent.clone() {
-                            let label = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-                            if ui.button(label).on_hover_text(p.display().to_string()).clicked() {
-                                self.guard(After::Open(Some(p)));
-                            }
-                        }
-                        ui.separator();
-                        if ui.button("Clear list").clicked() {
-                            self.prefs.recent.clear();
-                            self.prefs.save();
-                        }
-                    });
-                });
-                ui.separator();
-                if item(ui, "Save", "Ctrl+S") {
-                    self.save();
-                }
-                if item(ui, "Save As...", "Ctrl+Shift+S") {
-                    self.save_as();
-                }
-                ui.separator();
-                if item(ui, "Import song...", "") {
-                    self.import_song();
-                }
-                if item(ui, "Import lyrics...", "") {
-                    self.import_lyrics();
-                }
-                if item(ui, "Add photos...", "") {
-                    self.add_photos();
-                }
-                ui.separator();
-                if item(ui, "Add to Render Queue", "Ctrl+M") {
-                    self.add_to_queue();
-                }
-                if item(ui, "Save covers...", "") {
-                    self.save_covers();
-                }
-                ui.separator();
-                if item(ui, "Exit", "Alt+F4") {
-                    self.guard(After::Exit);
-                }
-            });
-            ui.menu_button("Edit", |ui| {
-                ui.set_min_width(220.0);
-                if ui.add_enabled(self.hist.can_undo(&self.project), egui::Button::new("Undo").shortcut_text("Ctrl+Z")).clicked() {
-                    self.undo();
-                }
-                if ui.add_enabled(self.hist.can_redo(), egui::Button::new("Redo").shortcut_text("Ctrl+Y")).clicked() {
-                    self.redo();
-                }
-                ui.separator();
-                let idle = self.tap.is_none();
-                if ui.add_enabled(idle, egui::Button::new("Lyrics \u{2192} code")).clicked() {
-                    self.lyrics_to_code();
-                }
-                if ui.add_enabled(idle, egui::Button::new("Clear sync times")).clicked() {
-                    self.clear_times();
-                }
-                if ui.add_enabled(idle && self.song_info().is_some(), egui::Button::new("Tap sync")).clicked() {
-                    self.start_tap();
-                }
-            });
-            ui.menu_button("View", |ui| {
-                ui.set_min_width(220.0);
-                for tab in Tab::ALL {
-                    let open = dock.find_tab(&tab).is_some();
-                    if ui.add(egui::Button::new(tab.label()).selected(open).shortcut_text(if open { "shown" } else { "" })).clicked() {
-                        if open {
-                            self.focus_tab = Some(tab);
-                        } else {
-                            dock.main_surface_mut().push_to_focused_leaf(tab);
-                        }
-                    }
-                }
-                ui.separator();
-                if ui.button("Reset layout").clicked() {
-                    *dock = default_dock();
-                }
-                ui.separator();
-                ui.menu_button("Preview quality", |ui| {
-                    for q in Quality::ALL {
-                        if ui.add(egui::Button::new(q.label()).selected(self.quality == q)).clicked() {
-                            self.quality = q;
-                            self.preview.dirty = true;
-                        }
-                    }
-                });
-            });
-            ui.menu_button("Help", |ui| {
-                ui.set_min_width(200.0);
-                if ui.button("Keyboard shortcuts").clicked() {
-                    self.show_keys = true;
-                }
-                if ui.button("About Lyricom").clicked() {
-                    self.show_about = true;
-                }
-            });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.add(primary("Export video")).on_hover_text("Open the Render Queue").clicked() {
-                    self.focus_tab = Some(Tab::Queue);
-                }
-                if ui.button("Save").on_hover_text("Ctrl+S").clicked() {
-                    self.save();
-                }
-            });
-        });
-    }
-
-    fn status_bar(&mut self, ui: &mut egui::Ui) {
+    /// One line of status: the last message, render progress, song, ffmpeg, version.
+    pub fn status_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 14.0;
             let small = |s: &str, c: Color32| RichText::new(s.to_string()).size(11.5).color(c);
@@ -1545,13 +1709,72 @@ impl State {
         });
     }
 
+    // ---- end of frame ----
+
+    fn after_frame(&mut self, ctx: &egui::Context) {
+        if self.hist.track(&self.project) {
+            self.refresh();
+        }
+        let pointer_down = ctx.input(|i| i.pointer.any_down());
+        self.hist.settle(&self.project, pointer_down, std::mem::take(&mut self.discrete));
+        if !self.hist.pending(&self.project) {
+            let (w, f) = (&self.project.look.watermark, &self.project.look.file_name);
+            if *w != self.prefs.watermark || Some(f) != self.prefs.file_name.as_ref() {
+                self.prefs.watermark = w.clone();
+                self.prefs.file_name = Some(f.clone());
+                self.prefs.save();
+            }
+        }
+        if self.quality.index() != self.prefs.quality {
+            self.prefs.quality = self.quality.index();
+            self.prefs.save();
+        }
+
+        let title = self.project.look.title.trim();
+        let name = match self.path.as_ref().filter(|p| !self.is_lib_file(p)).and_then(|p| p.file_name()) {
+            Some(n) => n.to_string_lossy().to_string(),
+            None if !title.is_empty() => title.to_string(),
+            None => "Untitled".to_string(),
+        };
+        let title = format!("{name}{} - Lyricom", if self.dirty() { " \u{2022}" } else { "" });
+        if title != self.title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.title = title;
+        }
+
+        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close && (self.dirty() || self.queue.active()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.confirm = Some(After::Exit);
+        }
+
+        self.autosave_tick(ctx);
+
+        let busy = self.playing
+            || self.tap.is_some()
+            || self.queue.active()
+            || self.ai_busy
+            || self.lyrics_lookup.is_some()
+            || self.photos_loading
+            || self.analyzing.is_some()
+            || self.preview.busy
+            || self.lib.busy;
+        if busy {
+            ctx.request_repaint();
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(150));
+        }
+    }
+
     fn modals(&mut self, ctx: &egui::Context) {
+        self.library_modals(ctx);
+        // dialogs keep their width on the desktop and shrink to fit a phone
+        let fit = |w: f32| w.min(ctx.content_rect().width() - 48.0);
         if let Some(after) = self.confirm.clone() {
             let mut choice = None;
             let dirty = self.dirty();
             let rendering = matches!(after, After::Exit) && self.queue.active();
             let m = egui::Modal::new(Id::unique("confirm_unsaved")).show(ctx, |ui| {
-                ui.set_width(380.0);
+                ui.set_width(fit(380.0));
                 let heading = if dirty {
                     "Save changes?"
                 } else if rendering {
@@ -1565,6 +1788,7 @@ impl State {
                     let name = self
                         .path
                         .as_ref()
+                        .filter(|p| !self.is_lib_file(p))
                         .and_then(|p| p.file_name())
                         .map_or_else(|| "This project".to_string(), |n| n.to_string_lossy().to_string());
                     ui.label(RichText::new(format!("{name} has changes that are not saved.")).color(SILVER_DIM));
@@ -1595,9 +1819,7 @@ impl State {
             match choice {
                 Some(0) => {
                     self.confirm = None;
-                    if self.save() {
-                        self.run_after(after);
-                    }
+                    self.save_then(Some(after));
                 }
                 Some(1) => {
                     // New / Open reset `saved` when they load; a cancelled or failed Open keeps the changes
@@ -1636,7 +1858,7 @@ impl State {
 
         if self.show_about {
             egui::Window::new("About Lyricom").open(&mut self.show_about).collapsible(false).resizable(false).show(ctx, |ui| {
-                ui.set_width(340.0);
+                ui.set_width(fit(340.0));
                 ui.label(RichText::new("LYRICOM").size(22.0).strong().color(Color32::WHITE).extra_letter_spacing(5.0));
                 ui.label(RichText::new(format!("Version {}", env!("CARGO_PKG_VERSION"))).color(CYAN));
                 ui.add_space(6.0);
@@ -1657,7 +1879,7 @@ impl State {
             let mut tap = false;
             let mut stop = false;
             egui::Modal::new(Id::unique("tapbox")).show(ctx, |ui| {
-                ui.set_width(340.0);
+                ui.set_width(fit(340.0));
                 ui.heading("Tap sync");
                 ui.label(RichText::new(format!("Line {} of {}", t.idx + 1, t.targets.len())).color(CYAN));
                 ui.label(RichText::new(next).strong().size(18.0));
@@ -1676,156 +1898,160 @@ impl State {
     }
 }
 
-/// A menu entry with a shortcut hint. Returns true when clicked.
-fn item(ui: &mut egui::Ui, text: &str, keys: &str) -> bool {
-    ui.add(egui::Button::new(text).shortcut_text(RichText::new(keys).color(SILVER_DIM))).clicked()
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+    use std::sync::Mutex;
 
-struct Tabs<'a> {
-    st: &'a mut State,
-}
-
-impl TabViewer for Tabs<'_> {
-    type Tab = Tab;
-
-    fn id(&mut self, tab: &mut Tab) -> Id {
-        Id::unique(("lyricom_tab", *tab))
+    /// Answers pickers from a script, a frame later, like the Android picker.
+    #[derive(Default)]
+    struct Fake {
+        asked: Mutex<Vec<PickKind>>,
+        answer: Mutex<Option<Vec<PathBuf>>>,
+        data: Option<PathBuf>,
     }
 
-    fn title(&mut self, tab: &mut Tab) -> egui::WidgetText {
-        tab.label().into()
-    }
-
-    fn ui(&mut self, ui: &mut egui::Ui, tab: &mut Tab) {
-        match tab {
-            Tab::Project => self.st.panel_project(ui),
-            Tab::Lyrics => self.st.panel_lyrics(ui),
-            Tab::Viewer => self.st.panel_viewer(ui),
-            Tab::Timeline => self.st.panel_timeline(ui),
-            Tab::Properties => self.st.panel_properties(ui),
-            Tab::Effects => self.st.panel_effects(ui),
-            Tab::Cover => self.st.panel_cover(ui),
-            Tab::Queue => self.st.panel_queue(ui),
+    impl Platform for Fake {
+        fn pick(&self, kind: PickKind) {
+            self.asked.lock().unwrap().push(kind);
+        }
+        fn poll_pick(&self) -> Option<Vec<PathBuf>> {
+            self.answer.lock().unwrap().take()
+        }
+        fn clipboard_text(&self) -> Option<String> {
+            None
+        }
+        fn set_clipboard_text(&self, _text: &str) {}
+        fn reveal(&self, _path: &Path) {}
+        fn data_dir(&self) -> Option<PathBuf> {
+            self.data.clone()
+        }
+        fn temp_dir(&self) -> PathBuf {
+            std::env::temp_dir()
+        }
+        fn save_to_gallery(&self, path: &Path) -> Result<PathBuf, String> {
+            Ok(path.to_path_buf())
+        }
+        fn share(&self, _path: &Path) -> Result<(), String> {
+            Ok(())
+        }
+        fn ffmpeg(&self) -> Option<PathBuf> {
+            None
         }
     }
 
-    fn scroll_bars(&self, tab: &Tab) -> [bool; 2] {
-        match tab {
-            Tab::Viewer | Tab::Timeline => [false, false],
-            _ => [false, true],
-        }
-    }
-}
-
-fn dock_style(style: &egui::Style) -> egui_dock::Style {
-    let mut s = egui_dock::Style::from_egui(style);
-    s.dock_area_padding = None;
-    s.main_surface_border_stroke = egui::Stroke::NONE;
-    s.separator.width = 4.0;
-    s.separator.color_idle = BG;
-    s.separator.color_hovered = CYAN_DEEP;
-    s.separator.color_dragged = CYAN;
-    s.tab_bar.bg_fill = BAR;
-    s.tab_bar.height = 30.0;
-    s.tab_bar.hline_color = EDGE;
-    s.tab_bar.corner_radius = egui::CornerRadius::ZERO;
-    s.tab.tab_body.bg_fill = PANEL;
-    s.tab.tab_body.stroke = egui::Stroke::NONE;
-    s.tab.tab_body.corner_radius = egui::CornerRadius::ZERO;
-    s.tab.tab_body.inner_margin = egui::Margin::symmetric(12, 8);
-    s.tab.hline_below_active_tab_name = true;
-    for (st, text, fill) in [
-        (&mut s.tab.active, Color32::WHITE, PANEL),
-        (&mut s.tab.focused, Color32::WHITE, PANEL),
-        (&mut s.tab.inactive, SILVER_DIM, BAR),
-        (&mut s.tab.hovered, SILVER, Color32::from_rgb(0x12, 0x17, 0x1b)),
-        (&mut s.tab.active_with_kb_focus, Color32::WHITE, PANEL),
-        (&mut s.tab.focused_with_kb_focus, Color32::WHITE, PANEL),
-        (&mut s.tab.inactive_with_kb_focus, SILVER_DIM, BAR),
-    ] {
-        st.text_color = text;
-        st.bg_fill = fill;
-        st.outline_color = EDGE;
-        st.corner_radius = egui::CornerRadius { nw: 4, ne: 4, sw: 0, se: 0 };
-    }
-    s.tab.focused.outline_color = CYAN_DEEP;
-    s.buttons.close_tab_color = SILVER_DIM;
-    s.buttons.close_tab_active_color = Color32::WHITE;
-    s.overlay.selection_color = CYAN.gamma_multiply(0.25);
-    s
-}
-
-pub struct App {
-    dock: DockState<Tab>,
-    st: State,
-}
-
-impl App {
-    pub fn new(cc: &eframe::CreationContext, args: Args) -> App {
-        theme::apply(&cc.egui_ctx);
-        App { dock: default_dock(), st: State::new(&cc.egui_ctx, &args) }
-    }
-}
-
-/// Deletes the preview WAVs this process decoded (one per song, tens of MB each).
-fn remove_preview_wavs() {
-    let prefix = format!("lyricom_preview_{}_", std::process::id());
-    let Ok(dir) = std::fs::read_dir(std::env::temp_dir()) else { return };
-    for e in dir.flatten() {
-        let name = e.file_name().to_string_lossy().to_string();
-        if name.starts_with(&prefix) && name.ends_with(".wav") {
-            let _ = std::fs::remove_file(e.path());
-        }
-    }
-}
-
-impl eframe::App for App {
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        self.st.stop_audio();
-        remove_preview_wavs();
+    #[test]
+    fn panel_names_map_to_tabs() {
+        assert_eq!(Tab::parse("effects"), Some(Tab::Effects));
+        assert_eq!(Tab::parse("Animation"), Some(Tab::Animation));
+        assert_eq!(Tab::parse("export"), Some(Tab::Export));
+        // names from the docked layout still work
+        assert_eq!(Tab::parse("project"), Some(Tab::Media));
+        assert_eq!(Tab::parse("properties"), Some(Tab::Basic));
+        assert_eq!(Tab::parse("queue"), Some(Tab::Export));
+        assert_eq!(Tab::parse("timeline"), None);
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let ctx = ui.ctx().clone();
-        let st = &mut self.st;
+    #[test]
+    fn pickers_answer_later() {
+        let fake = Arc::new(Fake::default());
+        let mut st = State::new(&egui::Context::default(), fake.clone(), &Args::default());
+        let dir = std::env::temp_dir().join(format!("lyricom_ui_pick_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Save As waits for the picker, then saves and runs what waited (here: a new project)
+        st.project.look.title = "Pick Test".into();
+        st.save_as_then(Some(After::New));
+        st.add_photos(); // ignored: a picker is already open
+        assert!(matches!(fake.asked.lock().unwrap().as_slice(), [PickKind::SaveProject { name, .. }] if name == "pick-test.lyricom"));
         st.poll();
-        if let Some(font) = st.font.clone() {
-            st.queue.tick(&font, st.ffmpeg.as_deref());
-        }
-        st.shortcuts(&ctx);
-        st.step_preview();
+        assert!(st.picking.is_some() && st.path.is_none());
+        let file = dir.join("pick");
+        *fake.answer.lock().unwrap() = Some(vec![file.clone()]);
+        st.poll();
+        assert!(st.picking.is_none());
+        assert!(dir.join("pick.lyricom").is_file());
+        assert_eq!(st.path, None, "the waiting New ran after the save");
 
-        if let Some(tab) = st.focus_tab.take() {
-            if self.dock.find_tab(&tab).is_none() {
-                self.dock.main_surface_mut().push_to_focused_leaf(tab);
-            }
-            let path = self.dock.find_tab(&tab).expect("the requested tab is open");
-            let _ = self.dock.set_active_tab(path);
-            self.dock.set_focused_node_and_surface(path.node_path());
-        }
+        // a cancelled picker changes nothing
+        st.import_song();
+        *fake.answer.lock().unwrap() = Some(Vec::new());
+        st.poll();
+        assert!(st.picking.is_none() && st.project.song.is_none());
 
-        egui::Panel::top("menu")
-            .frame(egui::Frame::new().fill(BAR).inner_margin(egui::Margin::symmetric(8, 3)))
-            .show(ui, |ui| st.menu_bar(ui, &mut self.dock));
-        egui::Panel::bottom("status")
-            .exact_size(24.0)
-            .frame(egui::Frame::new().fill(BAR).inner_margin(egui::Margin::symmetric(10, 0)))
-            .show(ui, |ui| st.status_bar(ui));
-        egui::CentralPanel::no_frame().frame(egui::Frame::new().fill(BG)).show(ui, |ui| {
-            DockArea::new(&mut self.dock)
-                .style(dock_style(ui.style()))
-                .show_leaf_collapse_buttons(false)
-                .show_leaf_close_all_buttons(false)
-                .show_inside(ui, &mut Tabs { st: &mut *st });
-        });
-        st.modals(&ctx);
-        st.after_frame(&ctx);
+        // Add to queue asks for the output first, then adds the job
+        st.add_to_queue();
+        assert!(st.queue.jobs.is_empty());
+        let out = dir.join("out.mp4");
+        *fake.answer.lock().unwrap() = Some(vec![out.clone()]);
+        st.poll();
+        assert_eq!(st.queue.jobs.len(), 1);
+        assert_eq!(st.queue.jobs[0].out, out);
+        let _ = std::fs::remove_dir_all(&dir);
     }
-}
 
-/// Window icon from the bundled PNG.
-pub fn icon() -> Option<egui::IconData> {
-    let img = image::load_from_memory(include_bytes!("../../assets/icon/lyricom-256.png")).ok()?.into_rgba8();
-    let (width, height) = img.dimensions();
-    Some(egui::IconData { rgba: img.into_raw(), width, height })
+    /// Autosave goes to the library without touching undo or the Save target; a run that ends
+    /// without on_exit (a crash) offers the work back as one undoable, unsaved change.
+    #[test]
+    fn autosave_then_crash_recovery() {
+        let data = std::env::temp_dir().join(format!("lyricom_ui_lib_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        let fake = || Arc::new(Fake { data: Some(data.clone()), ..Fake::default() });
+        let ctx = egui::Context::default();
+
+        let mut st = State::new(&ctx, fake(), &Args::default());
+        st.project.look.title = "Autosaved".into();
+        st.save(); // no file yet: saved into the library
+        let file = st.path.clone().expect("saved into the library");
+        assert!(st.is_lib_file(&file) && !st.dirty());
+        assert!(st.prefs.recent.is_empty(), "library files stay out of Open Recent");
+
+        st.project.speed = 321.0;
+        st.after_frame(&ctx);
+        st.autosave();
+        assert!(st.dirty(), "autosave is not a save");
+        assert_eq!(st.path.as_ref(), Some(&file));
+        assert!(st.can_undo());
+        let id = st.lib.id.clone().unwrap();
+        assert_eq!(Project::load(&file).unwrap().speed, 75.0, "the saved file is untouched");
+        assert!(st.can_restore_version());
+        drop(st); // crash: no on_exit, the session marker stays
+
+        let mut st = State::new(&ctx, fake(), &Args::default());
+        let r = st.lib.recovery.clone().expect("recovery offered");
+        assert_eq!((r.id.as_str(), r.title.as_str()), (id.as_str(), "Autosaved"));
+        st.recover();
+        st.after_frame(&ctx);
+        assert_eq!(st.project.speed, 321.0);
+        assert!(st.dirty());
+        assert_eq!(st.path.as_ref(), Some(&file));
+        st.undo();
+        assert_eq!(st.project.speed, 75.0, "undo goes back to the saved project");
+        st.redo();
+        st.save();
+        st.on_exit();
+
+        // a normal exit: nothing to recover, the project is listed with its thumbnail details
+        let mut st = State::new(&ctx, fake(), &Args::default());
+        assert!(st.lib.recovery.is_none());
+        let items = st.home_items();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].title, "Autosaved");
+        assert!(st.open_entry(&id));
+        assert_eq!(st.project.speed, 321.0);
+
+        // a new project autosaved and then discarded goes to the trash on exit
+        st.new_project();
+        st.project.speed = 111.0;
+        st.after_frame(&ctx);
+        st.autosave();
+        assert_eq!(st.home_items().len(), 2);
+        st.on_exit();
+        let st = State::new(&ctx, fake(), &Args::default());
+        assert!(st.lib.recovery.is_none());
+        assert_eq!(st.lib.store.as_ref().unwrap().list().len(), 1);
+        drop(st);
+        let _ = std::fs::remove_dir_all(&data);
+    }
 }

@@ -1,14 +1,27 @@
-//! The Timeline panel: ruler, audio, lyric lines, photos, cards and keyframe tracks.
+//! The Timeline panel: a toolbar, the ruler, then track headers and the audio, lyric, cards,
+//! photo and keyframe tracks.
 
+use super::mobile::widgets::{Icon, paint_icon};
 use super::theme::*;
 use super::{State, fmt_time, sync};
-use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Shape, Stroke, Ui, Vec2, pos2};
+use eframe::egui::{self, Align, Align2, Color32, CornerRadius, FontId, Layout, Pos2, Rect, Sense, Shape, Stroke, Ui, Vec2, pos2, vec2};
 use lyricom::export;
-use lyricom::project::{Ease, MAX_OFFSET_S, PhotoClip, SongClip};
+use lyricom::project::{Ease, MAX_OFFSET_S, Param, PhotoClip, SongClip};
 
-const HEAD_W: f32 = 148.0;
-const RULER_H: f32 = 27.0;
+const HEAD_W: f32 = 168.0;
+const RULER_H: f32 = 26.0;
 const KEY_HIT: f32 = 7.0;
+/// Shortest visible range when zoomed in, in ms.
+const MIN_VIEW: f64 = 400.0;
+
+const AUDIO_FILL: Color32 = Color32::from_rgb(0x0f, 0x3b, 0x38);
+const AUDIO_WAVE: Color32 = Color32::from_rgb(0x34, 0xc6, 0xad);
+const LYRIC_FILL: Color32 = Color32::from_rgb(0x24, 0x37, 0x55);
+const LYRIC_ACTIVE: Color32 = Color32::from_rgb(0x2c, 0x46, 0x6e);
+const LYRIC_TEXT: Color32 = Color32::from_rgb(0xdb, 0xe6, 0xff);
+const CARD_FILL: Color32 = Color32::from_rgb(0x3a, 0x2b, 0x55);
+const CARD_TEXT: Color32 = Color32::from_rgb(0xdc, 0xcd, 0xff);
+const PHOTO_FILL: Color32 = Color32::from_rgb(0x2a, 0x22, 0x40);
 
 #[derive(Clone, Copy)]
 enum RowKind {
@@ -16,15 +29,18 @@ enum RowKind {
     Lyrics,
     Photos,
     Cards,
+    Layer(usize),
     Track(usize),
 }
 
 impl RowKind {
     fn height(self) -> f32 {
         match self {
-            RowKind::Audio => 52.0,
-            RowKind::Lyrics => 38.0,
-            RowKind::Photos | RowKind::Cards | RowKind::Track(_) => 24.0,
+            RowKind::Audio => 58.0,
+            RowKind::Lyrics => 40.0,
+            RowKind::Photos => 46.0,
+            RowKind::Cards | RowKind::Layer(_) => 30.0,
+            RowKind::Track(_) => 28.0,
         }
     }
 }
@@ -58,6 +74,7 @@ pub(super) struct LyricDrag {
 pub(super) enum MediaClip {
     Audio,
     Photo(usize),
+    Layer(usize),
 }
 
 #[derive(Clone, Copy)]
@@ -114,8 +131,8 @@ fn key_shape(c: Pos2, ease: Ease, fill: Color32, stroke: Stroke) -> Shape {
     let r = 5.0;
     match ease {
         Ease::Linear => Shape::convex_polygon(diamond_pts(c, r + 0.5), fill, stroke),
-        Ease::Ease => Shape::circle_filled(c, r - 0.5, fill),
         Ease::Hold => Shape::rect_filled(Rect::from_center_size(c, Vec2::splat(r * 1.6)), 1.0, fill),
+        _ => Shape::circle_filled(c, r - 0.5, fill),
     }
 }
 
@@ -128,31 +145,7 @@ impl State {
     pub fn panel_timeline(&mut self, ui: &mut Ui) {
         let (start, end) = self.editor_span();
         let total = (end - start).max(1000.0);
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new(fmt_time(self.now_t() - start)).monospace().strong().color(CYAN));
-            ui.label(egui::RichText::new(format!("/ {}", fmt_time(total))).monospace().color(SILVER_DIM));
-            ui.separator();
-            if ui
-                .add(egui::Button::new("Snap to beats").selected(self.snap_beats))
-                .on_hover_text("Snap dragged lyric clips to nearby beat markers")
-                .clicked()
-            {
-                self.snap_beats = !self.snap_beats;
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("Fit").on_hover_text("Show the entire timeline").clicked() {
-                    self.tl_view = None;
-                }
-                let zoom_in = ui.button("+").on_hover_text("Zoom in").clicked();
-                let zoom_out = ui.button("−").on_hover_text("Zoom out").clicked();
-                if zoom_in || zoom_out {
-                    let (v0, len) = self.tl_view.unwrap_or((start, total));
-                    let anchor = self.now_t().clamp(v0, v0 + len);
-                    let next = (len * if zoom_in { 0.5 } else { 2.0 }).clamp(400.0, total);
-                    self.tl_view = Some((anchor - (anchor - v0) * next / len, next));
-                }
-            });
-        });
+        self.timeline_toolbar(ui, start, total);
         let full = ui.available_rect_before_wrap();
         ui.allocate_rect(full, Sense::hover());
         if full.width() < HEAD_W + 40.0 || full.height() < RULER_H + 20.0 {
@@ -169,7 +162,7 @@ impl State {
             let map = Map { left: lanes_left, width: lanes_w, v0, vlen };
             if zoom != 1.0 {
                 let anchor = map.t(hp.x.max(lanes_left));
-                let new_len = (vlen / zoom as f64).clamp(400.0, total);
+                let new_len = (vlen / zoom as f64).clamp(MIN_VIEW, total);
                 v0 = anchor - (anchor - v0) * new_len / vlen;
                 vlen = new_len;
                 self.tl_view = Some((v0, vlen));
@@ -198,6 +191,7 @@ impl State {
 
         // rows
         let mut rows = vec![RowKind::Audio, RowKind::Lyrics, RowKind::Photos, RowKind::Cards];
+        rows.extend((0..self.project.layers.len()).rev().map(RowKind::Layer));
         rows.extend((0..self.project.keys.len()).map(RowKind::Track));
         let rows_h: f32 = rows.iter().map(|r| r.height()).sum();
         let body = Rect::from_min_max(pos2(full.left(), full.top() + RULER_H), full.max);
@@ -218,48 +212,29 @@ impl State {
             if lane.bottom() < body.top() || lane.top() > body.bottom() {
                 continue;
             }
-            let bg = if ri % 2 == 0 { STAGE } else { BAR };
-            body_p.rect_filled(lane, 0.0, bg);
-            body_p.rect_filled(head, 0.0, PANEL);
-            body_p.hline(full.x_range(), lane.bottom() - 0.5, Stroke::new(1.0, EDGE));
-            let name = match row {
-                RowKind::Audio => "Audio".to_string(),
-                RowKind::Lyrics => format!("Lyrics  ·  {}", self.tl.cues.len()),
-                RowKind::Photos => "Photos".into(),
-                RowKind::Cards => "Cards".into(),
-                RowKind::Track(i) => self.project.keys.get(i).map_or_else(String::new, |tr| tr.param.label().to_string()),
-            };
-            let (name_col, ind) = match row {
-                RowKind::Track(_) => (SILVER, 16.0),
-                RowKind::Audio | RowKind::Lyrics => (SILVER, 10.0),
-                _ => (SILVER_DIM, 10.0),
-            };
-            if let RowKind::Track(_) = row {
-                body_p.add(Shape::convex_polygon(diamond_pts(pos2(head.left() + 8.0, head.center().y), 3.5), CYAN_DEEP, Stroke::NONE));
-            }
-            body_p.with_clip_rect(head.shrink2(Vec2::new(4.0, 0.0))).text(
-                pos2(head.left() + ind, head.center().y),
-                Align2::LEFT_CENTER,
-                name,
-                FontId::proportional(12.0),
-                name_col,
-            );
+            body_p.rect_filled(lane, 0.0, STAGE);
+            body_p.hline(lane.x_range(), lane.bottom() - 0.5, Stroke::new(1.0, BG));
+            self.track_header(ui, &body_p, head, body, row, ri);
             let lp = body_p.with_clip_rect(lane.intersect(body));
             let resp = ui.interact(lane.intersect(body), ui.scope_id().with(("tl_row", ri)), Sense::click_and_drag());
 
-            if matches!(row, RowKind::Audio | RowKind::Photos) {
+            if matches!(row, RowKind::Audio | RowKind::Photos | RowKind::Layer(_)) {
                 let pointer = if resp.drag_started() { ui.input(|i| i.pointer.press_origin()) } else { resp.interact_pointer_pos() };
-                let hit = if matches!(row, RowKind::Audio) {
-                    self.draw_audio(&lp, lane, &map, pointer)
-                } else {
-                    self.draw_photos(&lp, lane, &map, pointer)
+                let hit = match row {
+                    RowKind::Audio => self.draw_audio(&lp, lane, &map, pointer),
+                    RowKind::Photos => {
+                        let thumbs: Vec<_> = (0..self.project.photos.len()).map(|i| self.photo_thumb(i)).collect();
+                        self.draw_photos(&lp, lane, &map, pointer, &thumbs)
+                    }
+                    RowKind::Layer(i) => self.draw_layer(&lp, lane, &map, pointer, i),
+                    _ => None,
                 };
                 if self.edit_media_gesture(row, &resp, hit, pointer, &map) {
                     continue;
                 }
             }
             match row {
-                RowKind::Audio | RowKind::Photos => {}
+                RowKind::Audio | RowKind::Photos | RowKind::Layer(_) => {}
                 RowKind::Lyrics => {
                     let click_pos = if resp.drag_started() { ui.input(|i| i.pointer.press_origin()) } else { resp.interact_pointer_pos() };
                     let hit = self.draw_lyrics(&lp, lane, &map, click_pos);
@@ -348,9 +323,9 @@ impl State {
 
         // ruler (drawn last so it sits over rows)
         let ruler = Rect::from_min_max(full.min, pos2(full.right(), full.top() + RULER_H));
-        painter.rect_filled(ruler, 0.0, BAR);
+        painter.rect_filled(ruler, 0.0, PANEL);
         painter.hline(full.x_range(), ruler.bottom() - 0.5, Stroke::new(1.0, EDGE));
-        painter.text(pos2(full.left() + 10.0, ruler.center().y), Align2::LEFT_CENTER, "TRACK", FontId::proportional(11.0), SILVER_DIM);
+        painter.text(pos2(full.left() + 12.0, ruler.center().y), Align2::LEFT_CENTER, fmt_time(now - start), FontId::monospace(12.0), CYAN);
         let rp = painter.with_clip_rect(Rect::from_min_max(pos2(lanes_left, ruler.top()), ruler.max));
         let step = nice_step(vlen / lanes_w as f64);
         let minor = step / 5.0;
@@ -359,21 +334,16 @@ impl State {
             let x = map.x(t);
             let k = ((t - start) / minor).round() as i64;
             if k % 5 == 0 {
-                rp.vline(x, ruler.y_range(), Stroke::new(1.0, MUTED));
+                rp.vline(x, (ruler.bottom() - 9.0)..=ruler.bottom(), Stroke::new(1.0, MUTED));
                 let s = ((t - start) / 1000.0).max(0.0);
                 let label = if step < 1000.0 {
                     format!("{}:{:04.1}", (s / 60.0) as u32, s % 60.0)
                 } else {
                     format!("{}:{:02}", (s / 60.0) as u32, (s % 60.0).round() as u32 % 60)
                 };
-                rp.text(pos2(x + 4.0, ruler.top() + 3.0), Align2::LEFT_TOP, label, FontId::proportional(10.5), SILVER_DIM);
-                body_p.with_clip_rect(Rect::from_min_max(pos2(lanes_left, body.top()), body.max)).vline(
-                    x,
-                    body.y_range(),
-                    Stroke::new(1.0, EDGE.gamma_multiply(0.48)),
-                );
+                rp.text(pos2(x + 4.0, ruler.top() + 4.0), Align2::LEFT_TOP, label, FontId::proportional(10.5), SILVER_DIM);
             } else {
-                rp.vline(x, (ruler.bottom() - 5.0)..=ruler.bottom(), Stroke::new(1.0, Color32::from_rgb(0x2a, 0x33, 0x3a)));
+                rp.vline(x, (ruler.bottom() - 4.0)..=ruler.bottom(), Stroke::new(1.0, EDGE));
             }
             t += minor;
         }
@@ -394,15 +364,25 @@ impl State {
         // header separator
         painter.vline(lanes_left - 0.5, full.y_range(), Stroke::new(1.0, EDGE));
 
-        // playhead
+        // playhead: a white line with a cyan handle on the ruler
         let px = map.x(now);
         if px >= lanes_left - 1.0 && px <= full.right() {
-            painter.vline(px, (ruler.top() + 6.0)..=full.bottom(), Stroke::new(1.5, RED));
-            let top = ruler.top() + 4.0;
+            painter.with_clip_rect(Rect::from_min_max(pos2(lanes_left - 7.0, full.top()), full.max)).vline(
+                px,
+                (ruler.top() + 12.0)..=full.bottom(),
+                Stroke::new(1.5, Color32::WHITE),
+            );
+            let top = ruler.top() + 3.0;
             painter.add(Shape::convex_polygon(
-                vec![pos2(px - 5.0, top), pos2(px + 5.0, top), pos2(px + 5.0, top + 8.0), pos2(px, top + 13.0), pos2(px - 5.0, top + 8.0)],
-                RED,
-                Stroke::NONE,
+                vec![
+                    pos2(px - 6.0, top),
+                    pos2(px + 6.0, top),
+                    pos2(px + 6.0, top + 10.0),
+                    pos2(px, top + 16.0),
+                    pos2(px - 6.0, top + 10.0),
+                ],
+                CYAN,
+                Stroke::new(1.0, Color32::WHITE),
             ));
         }
 
@@ -430,6 +410,166 @@ impl State {
         }
     }
 
+    /// Tools on the left (select, snap, add keyframe, delete), zoom on the right.
+    fn timeline_toolbar(&mut self, ui: &mut Ui, start: f64, total: f64) {
+        header(ui, |ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            icon_button(ui, Icon::Pointer, "Select: click a clip, line or keyframe", true, true);
+            ui.add(egui::Separator::default().vertical().spacing(10.0));
+            if icon_button(ui, Icon::Magnet, "Snap dragged lyric clips to beats", true, self.snap_beats).clicked() {
+                self.snap_beats = !self.snap_beats;
+            }
+            let param = self.sel_key.and_then(|(t, _)| self.project.keys.get(t)).map(|tr| tr.param).or(self.last_param);
+            let can_add = param.is_some_and(|p| self.key_mark(p) != KeyMark::Here);
+            let tip = match param {
+                Some(p) if can_add => format!("Add a {} keyframe at the playhead", p.label()),
+                Some(p) => format!("{} already has a keyframe at the playhead", p.label()),
+                None => "Add a keyframe: first change a value in Effects, Camera or the Animation tab".into(),
+            };
+            if icon_button(ui, Icon::Diamond, &tip, can_add, false).clicked()
+                && let Some(p) = param
+            {
+                self.toggle_key(p);
+            }
+            let photo = match self.sel_media {
+                Some(MediaClip::Photo(i)) => Some(i),
+                _ => None,
+            };
+            let can_delete = self.sel_key.is_some() || photo.is_some();
+            if icon_button(ui, Icon::Trash, "Delete the selected keyframe or photo", can_delete, false).clicked() {
+                if let Some((t, k)) = self.sel_key {
+                    self.remove_key(t, k);
+                } else if let Some(i) = photo {
+                    self.remove_photo(i);
+                }
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                if icon_button(ui, Icon::Fit, "Fit the whole video", self.tl_view.is_some(), false).clicked() {
+                    self.tl_view = None;
+                }
+                ui.add(egui::Separator::default().vertical().spacing(10.0));
+                let (v0, len) = self.tl_view.unwrap_or((start, total));
+                let max_z = (total / MIN_VIEW).max(1.0).ln();
+                let zoom_in = icon_button(ui, Icon::Plus, "Zoom in (Ctrl + wheel)", len > MIN_VIEW + 1.0, false).clicked();
+                let mut z = if max_z > 0.0 { ((total / len).ln() / max_z) as f32 } else { 0.0 };
+                ui.spacing_mut().slider_width = 110.0;
+                let slider = ui.add(egui::Slider::new(&mut z, 0.0..=1.0).show_value(false)).on_hover_text("Zoom");
+                let zoom_out = icon_button(ui, Icon::Minus, "Zoom out", self.tl_view.is_some(), false).clicked();
+                let next = if zoom_in || zoom_out {
+                    Some((len * if zoom_in { 0.5 } else { 2.0 }).clamp(MIN_VIEW, total))
+                } else if slider.changed() {
+                    Some((total * (-(z as f64) * max_z).exp()).clamp(MIN_VIEW, total))
+                } else {
+                    None
+                };
+                if let Some(next) = next {
+                    let anchor = self.now_t().clamp(v0, v0 + len);
+                    self.tl_view = Some((anchor - (anchor - v0) * next / len, next));
+                }
+            });
+        });
+    }
+
+    /// The left end of a track: an icon, the name, and a show / mute toggle where it applies.
+    fn track_header(&mut self, ui: &mut Ui, p: &egui::Painter, head: Rect, body: Rect, row: RowKind, ri: usize) {
+        p.rect_filled(head, 0.0, PANEL);
+        p.hline(head.x_range(), head.bottom() - 0.5, Stroke::new(1.0, BG));
+        let track_param = match row {
+            RowKind::Track(i) => self.project.keys.get(i).map(|tr| tr.param),
+            _ => None,
+        };
+        let (icon, name, color) = match row {
+            RowKind::Audio => (Icon::Music, "Audio".to_string(), AUDIO_WAVE),
+            RowKind::Lyrics => (Icon::Lines, format!("Lyrics  \u{00b7}  {}", self.tl.cues.len()), LYRIC_TEXT),
+            RowKind::Cards => (Icon::Cover, "Cards".to_string(), CARD_TEXT),
+            RowKind::Photos => (Icon::Image, format!("Photos  \u{00b7}  {}", self.project.photos.len()), CARD_TEXT),
+            RowKind::Layer(i) => (Icon::Sliders, self.project.layers[i].content.label().to_string(), CARD_TEXT),
+            RowKind::Track(_) => (Icon::Diamond, track_param.map_or_else(String::new, |p| p.label().to_string()), YELLOW),
+        };
+        let indent = if matches!(row, RowKind::Track(_)) { 22.0 } else { 12.0 };
+        let isz = if matches!(row, RowKind::Track(_)) { 12.0 } else { 15.0 };
+        paint_icon(p, Rect::from_center_size(pos2(head.left() + indent + 7.0, head.center().y), Vec2::splat(isz)), icon, color);
+        let picked = track_param.is_some() && track_param == self.last_param;
+        let text_col = if picked { Color32::WHITE } else { SILVER };
+        p.with_clip_rect(Rect::from_min_max(head.min, pos2(head.right() - 32.0, head.bottom()))).text(
+            pos2(head.left() + indent + 22.0, head.center().y),
+            Align2::LEFT_CENTER,
+            name,
+            FontId::proportional(12.0),
+            text_col,
+        );
+        if let Some(param) = track_param {
+            let resp = ui.interact(head.intersect(body), ui.scope_id().with(("tl_head", ri)), Sense::click());
+            if resp.on_hover_text("Pick this value for the add-keyframe button").clicked() {
+                self.last_param = Some(param);
+            }
+        }
+
+        let photos_on = self.value_at(Param::PhotoStrength) > 0.0;
+        let toggle = match row {
+            RowKind::Audio => {
+                Some((if self.mute_preview { Icon::Mute } else { Icon::Volume }, !self.mute_preview, "Play the song in the preview"))
+            }
+            RowKind::Cards => {
+                let on = self.project.look.intro || self.project.look.outro;
+                Some((if on { Icon::Eye } else { Icon::EyeOff }, on, "Show the intro and outro cards"))
+            }
+            RowKind::Photos if !self.project.photos.is_empty() => {
+                Some((if photos_on { Icon::Eye } else { Icon::EyeOff }, photos_on, "Show the photos"))
+            }
+            RowKind::Layer(i) => {
+                let on = self.project.layers[i].visible;
+                Some((if on { Icon::Eye } else { Icon::EyeOff }, on, "Show the layer"))
+            }
+            _ => None,
+        };
+        let Some((icon, on, tip)) = toggle else { return };
+        let tr = Rect::from_center_size(pos2(head.right() - 18.0, head.center().y), Vec2::splat(24.0));
+        if !body.contains_rect(tr) {
+            return;
+        }
+        let resp = ui.interact(tr, ui.scope_id().with(("tl_toggle", ri)), Sense::click());
+        if resp.hovered() {
+            p.rect_filled(tr, 5.0, FIELD);
+        }
+        paint_icon(p, tr.shrink(5.0), icon, if on { SILVER } else { MUTED });
+        if !resp.on_hover_text(tip).clicked() {
+            return;
+        }
+        match row {
+            RowKind::Audio => {
+                let was = self.playing;
+                self.pause_playback();
+                self.mute_preview = !self.mute_preview;
+                if was {
+                    self.play();
+                }
+            }
+            RowKind::Cards => {
+                let l = &mut self.project.look;
+                l.intro = !on;
+                l.outro = !on;
+                self.discrete = true;
+            }
+            RowKind::Photos => {
+                if on {
+                    self.hidden_photos = Some(self.value_at(Param::PhotoStrength));
+                    self.set_value(Param::PhotoStrength, 0.0);
+                } else {
+                    let level = self.hidden_photos.take().unwrap_or(0.35).max(0.05);
+                    self.set_value(Param::PhotoStrength, level);
+                }
+                self.discrete = true;
+            }
+            RowKind::Layer(i) => {
+                self.project.layers[i].visible = !on;
+                self.discrete = true;
+            }
+            _ => {}
+        }
+    }
+
     fn edit_media_gesture(
         &mut self,
         row: RowKind,
@@ -447,7 +587,11 @@ impl State {
                 Some(MediaDrag { clip, trim, origin_x: p.x, seconds_per_px: map.vlen / f64::from(map.width) / 1000.0, delta: 0.0 });
         }
         if let Some(drag) = &mut self.media_drag
-            && matches!((row, drag.clip), (RowKind::Audio, MediaClip::Audio) | (RowKind::Photos, MediaClip::Photo(_)))
+            && match (row, drag.clip) {
+                (RowKind::Audio, MediaClip::Audio) | (RowKind::Photos, MediaClip::Photo(_)) => true,
+                (RowKind::Layer(i), MediaClip::Layer(j)) => i == j,
+                _ => false,
+            }
         {
             if let Some(p) = resp.interact_pointer_pos() {
                 drag.delta = f64::from(p.x - drag.origin_x) * drag.seconds_per_px;
@@ -463,6 +607,13 @@ impl State {
                     MediaClip::Photo(i) => {
                         let clip = self.dragged_photo(i, drag);
                         self.project.photo_clips.insert(i, clip);
+                        self.discrete = true;
+                    }
+                    MediaClip::Layer(i) => {
+                        let layer = &mut self.project.layers[i];
+                        let clip = Self::dragged_interval(PhotoClip { start_s: layer.start_s, end_s: layer.end_s }, drag);
+                        layer.start_s = clip.start_s;
+                        layer.end_s = clip.end_s;
                         self.discrete = true;
                     }
                 }
@@ -495,7 +646,10 @@ impl State {
     }
 
     fn dragged_photo(&self, i: usize, d: MediaDrag) -> PhotoClip {
-        let mut c = self.project.photo_clip(&self.tl, i);
+        Self::dragged_interval(self.project.photo_clip(&self.tl, i), d)
+    }
+
+    fn dragged_interval(mut c: PhotoClip, d: MediaDrag) -> PhotoClip {
         c.start_s = c.start_s.clamp(0.0, MAX_OFFSET_S - 0.05);
         c.end_s = c.end_s.clamp(c.start_s + 0.05, MAX_OFFSET_S);
         match d.trim {
@@ -508,6 +662,32 @@ impl State {
             Trim::Right => c.end_s = (c.end_s + d.delta).clamp(c.start_s + 0.05, MAX_OFFSET_S),
         }
         c
+    }
+
+    fn draw_layer(&self, p: &egui::Painter, lane: Rect, map: &Map, pointer: Option<Pos2>, i: usize) -> Option<(MediaClip, Trim)> {
+        let layer = self.project.layers.get(i)?;
+        let target = MediaClip::Layer(i);
+        let mut clip = PhotoClip { start_s: layer.start_s, end_s: layer.end_s };
+        if let Some(drag) = self.media_drag.filter(|d| d.clip == target) {
+            clip = Self::dragged_interval(clip, drag);
+        }
+        let r = clip_rect(lane, map, self.project.video_start(&self.tl), clip.start_s, clip.end_s);
+        if !r.intersects(lane) {
+            return None;
+        }
+        p.rect_filled(r, 5.0, if layer.visible { CARD_FILL } else { PHOTO_FILL });
+        if self.sel_layer == Some(i) {
+            p.rect_stroke(r, 5.0, Stroke::new(2.0, CYAN), egui::StrokeKind::Inside);
+            paint_trim_handles(p, r, CYAN);
+        }
+        p.with_clip_rect(r.intersect(lane).shrink(2.0)).text(
+            pos2(r.left().max(lane.left()) + 9.0, r.center().y),
+            Align2::LEFT_CENTER,
+            layer.label(),
+            FontId::proportional(11.0),
+            CARD_TEXT,
+        );
+        pointer.filter(|pos| r.contains(*pos)).map(|pos| (target, trim_hit(r, pos)))
     }
 
     fn draw_audio(&self, p: &egui::Painter, lane: Rect, map: &Map, pointer: Option<Pos2>) -> Option<(MediaClip, Trim)> {
@@ -530,10 +710,19 @@ impl State {
             return None;
         }
         let selected = self.sel_media == Some(MediaClip::Audio);
-        let stroke = if selected { CYAN } else { CYAN_DEEP };
-        p.rect(rect, 4.0, CYAN_DIM, Stroke::new(1.0, stroke), egui::StrokeKind::Inside);
+        let alpha = if self.mute_preview { 0.5 } else { 1.0 };
+        p.rect_filled(rect, 5.0, AUDIO_FILL.gamma_multiply(alpha));
         let wave = p.with_clip_rect(rect.intersect(lane).shrink(1.0));
-        let col = CYAN.gamma_multiply(0.55);
+        let col = AUDIO_WAVE.gamma_multiply(0.85 * alpha);
+        let name = self.project.song.as_ref().and_then(|s| s.file_stem()).map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+        wave.text(
+            pos2(rect.left().max(lane.left()) + 7.0, rect.top() + 8.0),
+            Align2::LEFT_CENTER,
+            name,
+            FontId::proportional(10.5),
+            AUDIO_WAVE.gamma_multiply(alpha),
+        );
+        let mid = mid + 5.0;
         let mut x = lane.left().max(rect.left());
         let to_source = |x| clip.in_s + (map.t(x) - origin) / 1000.0 - clip.start_s;
         while x < lane.right().min(rect.right()) {
@@ -543,22 +732,37 @@ impl State {
             let j = (b.ceil() as usize).min(s.peaks.len());
             if i < j {
                 let peak = s.peaks[i..j].iter().copied().fold(0.0, f32::max);
-                let h = (peak * (lane.height() * 0.5 - 6.0)).max(0.5);
+                let h = (peak * (lane.height() * 0.5 - 12.0)).max(0.5);
                 wave.vline(x, (mid - h)..=(mid + h), Stroke::new(1.0, col));
             }
             x += 2.0;
         }
-        for &b in &s.onsets {
+        // detected beats (without the hidden ones) as short yellow ticks, hand-placed marks as tall cyan ones
+        let a = &self.project.audio;
+        let detected = a.merge_beats(&s.onsets);
+        let manual = |b: f64| a.beats_manual.iter().any(|&m| (m - b).abs() < 1e-6);
+        for b in detected {
             if !(clip.in_s..clip.out_s).contains(&b) {
                 continue;
             }
             let x = map.x(origin + (clip.start_s + b - clip.in_s) * 1000.0);
-            if lane.x_range().contains(x) {
-                p.vline(x, (lane.bottom() - 8.0)..=(lane.bottom() - 3.0), Stroke::new(1.0, AMBER.gamma_multiply(0.8)));
+            if !lane.x_range().contains(x) {
+                continue;
+            }
+            if manual(b) {
+                wave.vline(x, (rect.top() + 14.0)..=(rect.bottom() - 2.0), Stroke::new(1.5, CYAN.gamma_multiply(alpha)));
+                wave.add(egui::Shape::convex_polygon(
+                    vec![pos2(x - 3.5, rect.bottom() - 2.0), pos2(x + 3.5, rect.bottom() - 2.0), pos2(x, rect.bottom() - 7.0)],
+                    CYAN.gamma_multiply(alpha),
+                    Stroke::NONE,
+                ));
+            } else {
+                wave.vline(x, (rect.bottom() - 7.0)..=(rect.bottom() - 2.0), Stroke::new(1.0, YELLOW.gamma_multiply(0.75 * alpha)));
             }
         }
         if selected {
-            paint_trim_handles(p, rect, stroke);
+            p.rect_stroke(rect, 5.0, Stroke::new(2.0, CYAN), egui::StrokeKind::Inside);
+            paint_trim_handles(p, rect, CYAN);
         }
         pointer.filter(|&pos| rect.contains(pos)).map(|pos| (MediaClip::Audio, trim_hit(rect, pos)))
     }
@@ -579,34 +783,24 @@ impl State {
             let selected = self.sel_line == Some(i);
             let fx = self.project.lines.get(&i);
             let active = (t0..t1).contains(&now);
-            let fill = if selected {
-                CYAN_DEEP
-            } else if active {
-                Color32::from_rgb(29, 64, 76)
-            } else {
-                CYAN_DIM
-            };
-            p.rect(
-                r,
-                CornerRadius::same(3),
-                fill,
-                Stroke::new(1.0, if selected || active { CYAN } else { CYAN_DEEP }),
-                egui::StrokeKind::Inside,
-            );
-            let mut tx = r.left() + 6.0;
+            p.rect_filled(r, CornerRadius::same(5), if active || selected { LYRIC_ACTIVE } else { LYRIC_FILL });
+            if selected {
+                p.rect_stroke(r, CornerRadius::same(5), Stroke::new(2.0, CYAN), egui::StrokeKind::Inside);
+            }
+            let mut tx = r.left().max(lane.left()) + 7.0;
             if let Some(fx) = fx {
-                let c = fx.color.map_or(AMBER, |c| Color32::from_rgb(c[0], c[1], c[2]));
-                p.rect_filled(Rect::from_min_size(r.min, Vec2::new(3.0, r.height())), CornerRadius { nw: 3, sw: 3, ne: 0, se: 0 }, c);
-                tx += 2.0;
+                let c = fx.color.map_or(YELLOW, |c| Color32::from_rgb(c[0], c[1], c[2]));
+                p.circle_filled(pos2(tx + 2.5, r.center().y), 3.0, c);
+                tx += 9.0;
             }
             let ln = &tl.lines[i];
             let text: String = tl.text[ln.start..ln.start + ln.len].iter().collect::<String>().trim().to_string();
-            p.with_clip_rect(r.shrink(1.0).intersect(lane)).text(
+            p.with_clip_rect(r.shrink(2.0).intersect(lane)).text(
                 pos2(tx, r.center().y),
                 Align2::LEFT_CENTER,
                 text,
-                FontId::monospace(11.0),
-                if selected { Color32::WHITE } else { SILVER },
+                FontId::monospace(11.5),
+                if selected { Color32::WHITE } else { LYRIC_TEXT },
             );
             if pointer.is_some_and(|c| r.contains(c)) {
                 hit = Some(i);
@@ -619,13 +813,21 @@ impl State {
             let label_x = (x + 7.0).min(lane.right() - 65.0).max(lane.left() + 6.0);
             let badge = Rect::from_min_size(pos2(label_x - 3.0, lane.top() + 8.0), Vec2::new(64.0, 21.0));
             p.rect_filled(badge, 4.0, AMBER);
-            p.text(badge.center(), Align2::CENTER_CENTER, label, FontId::monospace(11.0), BG);
+            p.text(badge.center(), Align2::CENTER_CENTER, label, FontId::monospace(11.0), INK);
         }
         hit
     }
 
-    fn draw_photos(&self, p: &egui::Painter, lane: Rect, map: &Map, pointer: Option<Pos2>) -> Option<(MediaClip, Trim)> {
+    fn draw_photos(
+        &self,
+        p: &egui::Painter,
+        lane: Rect,
+        map: &Map,
+        pointer: Option<Pos2>,
+        thumbs: &[Option<(egui::TextureId, [usize; 2])>],
+    ) -> Option<(MediaClip, Trim)> {
         let origin = self.project.video_start(&self.tl);
+        let alpha = if self.value_at(Param::PhotoStrength) > 0.0 { 1.0 } else { 0.4 };
         let mut hit = None;
         for (i, path) in self.project.photos.iter().enumerate() {
             let target = MediaClip::Photo(i);
@@ -638,24 +840,32 @@ impl State {
                 continue;
             }
             let selected = self.sel_media == Some(target);
-            p.rect(
-                r,
-                3.0,
-                Color32::from_rgb(52, 42, 76),
-                Stroke::new(1.0, if selected { SILVER } else { MUTED }),
-                egui::StrokeKind::Inside,
-            );
+            p.rect_filled(r, 5.0, PHOTO_FILL);
+            // a film strip of the photo across the clip
+            if let Some(Some((id, size))) = thumbs.get(i) {
+                let strip = p.with_clip_rect(r.shrink(1.0).intersect(lane));
+                let tw = (r.height() * (size[0] as f32 / size[1].max(1) as f32).clamp(0.6, 1.8)).max(8.0);
+                let mut x = r.left() + 1.0;
+                while x < r.right().min(lane.right()) {
+                    if x + tw > lane.left() {
+                        let cell = Rect::from_min_size(pos2(x, r.top() + 1.0), vec2(tw, r.height() - 2.0));
+                        strip.image(*id, cell, cover_uv(*size, cell.width() / cell.height()), Color32::WHITE.gamma_multiply(alpha));
+                    }
+                    x += tw + 1.0;
+                }
+            }
             if selected {
-                paint_trim_handles(p, r, SILVER);
+                p.rect_stroke(r, 5.0, Stroke::new(2.0, CYAN), egui::StrokeKind::Inside);
+                paint_trim_handles(p, r, CYAN);
+            } else {
+                p.rect_stroke(r, 5.0, Stroke::new(1.0, Color32::from_black_alpha(160)), egui::StrokeKind::Inside);
             }
             let name = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-            p.with_clip_rect(r.intersect(lane)).text(
-                pos2(r.left() + 9.0, r.center().y),
-                Align2::LEFT_CENTER,
-                name,
-                FontId::proportional(11.0),
-                SILVER,
-            );
+            let lp = p.with_clip_rect(r.shrink(2.0).intersect(lane));
+            let g = lp.layout_no_wrap(name, FontId::proportional(10.5), SILVER);
+            let tag = Rect::from_min_size(pos2(r.left().max(lane.left()) + 4.0, r.top() + 4.0), g.size() + vec2(8.0, 2.0));
+            lp.rect_filled(tag, 3.0, Color32::from_black_alpha(170));
+            lp.galley(tag.min + vec2(4.0, 1.0), g, SILVER);
             if let Some(pos) = pointer.filter(|pos| r.contains(*pos)) {
                 hit = Some((target, trim_hit(r, pos)));
             }
@@ -670,13 +880,13 @@ impl State {
         let card = |a: f64, b: f64, label: &str| {
             let r = Rect::from_min_max(pos2(map.x(a) + 1.0, lane.top() + 3.0), pos2(map.x(b) - 1.0, lane.bottom() - 3.0));
             if r.width() > 1.0 {
-                p.rect_filled(r, 3.0, Color32::from_rgb(0x2a, 0x22, 0x14));
-                p.with_clip_rect(r.intersect(lane)).text(
-                    pos2(r.left() + 5.0, r.center().y),
+                p.rect_filled(r, 5.0, CARD_FILL);
+                p.with_clip_rect(r.shrink(1.0).intersect(lane)).text(
+                    pos2(r.left().max(lane.left()) + 7.0, r.center().y),
                     Align2::LEFT_CENTER,
                     label,
-                    FontId::proportional(10.5),
-                    AMBER,
+                    FontId::proportional(11.0),
+                    CARD_TEXT,
                 );
             }
         };
@@ -705,7 +915,7 @@ impl State {
         // value curve hint: a faint line between keys
         if keys.len() > 1 {
             let pts: Vec<Pos2> = keys.iter().map(|k| pos2(map.x(k.t), mid)).collect();
-            p.line(pts, Stroke::new(1.0, Color32::from_rgb(0x1f, 0x3d, 0x46)));
+            p.line(pts, Stroke::new(2.0, YELLOW.gamma_multiply(0.3)));
         }
         for (ki, k) in keys.iter().enumerate() {
             let x = map.x(k.t);
@@ -713,8 +923,11 @@ impl State {
                 continue;
             }
             let sel = self.sel_key == Some((ti, ki));
-            let fill = if sel { CYAN } else { SILVER_DIM };
-            p.add(key_shape(pos2(x, mid), k.ease, fill, Stroke::new(1.0, if sel { Color32::WHITE } else { fill })));
+            let fill = if sel { YELLOW } else { YELLOW.gamma_multiply(0.8) };
+            p.add(key_shape(pos2(x, mid), k.ease, fill, Stroke::new(1.5, if sel { Color32::WHITE } else { fill })));
+            if sel {
+                p.circle_stroke(pos2(x, mid), 8.5, Stroke::new(1.5, CYAN));
+            }
         }
 
         let hit = |pos: Pos2| {
