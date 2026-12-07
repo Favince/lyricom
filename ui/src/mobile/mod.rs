@@ -5,6 +5,7 @@
 
 mod editor;
 mod home;
+mod layers;
 mod sheets;
 pub(crate) mod widgets;
 
@@ -37,7 +38,7 @@ enum Sheet {
 
 impl Sheet {
     fn full(self) -> bool {
-        matches!(self, Sheet::Lyrics | Sheet::Layers | Sheet::Project | Sheet::Cover | Sheet::Export)
+        matches!(self, Sheet::Lyrics | Sheet::Project | Sheet::Cover | Sheet::Export)
     }
 
     fn title(self) -> &'static str {
@@ -93,6 +94,8 @@ pub struct Mobile {
     tl_ms: f64,
     tl_scroll: f32,
     tl_drag: Option<TlDrag>,
+    /// The layer being moved, pinched or twisted on the preview.
+    layer_touch: Option<usize>,
     logo: Option<egui::TextureHandle>,
     /// The library project whose long-press menu is open.
     menu_for: Option<crate::library::Meta>,
@@ -124,6 +127,7 @@ impl Mobile {
             tl_ms: 8000.0,
             tl_scroll: 0.0,
             tl_drag: None,
+            layer_touch: None,
             logo: None,
             menu_for: None,
             toast: None,
@@ -225,6 +229,7 @@ impl Mobile {
         self.tl_ms = 8000.0;
         self.tl_scroll = 0.0;
         self.tl_drag = None;
+        self.layer_touch = None;
         self.export = None;
     }
 
@@ -250,6 +255,8 @@ impl Mobile {
         self.st.sel_key = None;
         self.st.key_drag = None;
         self.st.sel_media = None;
+        self.st.sel_layer = None;
+        self.layer_touch = None;
         self.sel_cards = false;
         self.ease_view = false;
     }

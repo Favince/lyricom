@@ -11,7 +11,9 @@ use eframe::egui::{self, Align, Align2, Color32, FontId, Layout, Rect, RichText,
 use lyricom::convert::{parse_stamp, strip_stamp};
 use lyricom::cover;
 use lyricom::export::Format;
-use lyricom::project::{CamMove, Effects, Hit, LineFx, MAX_OFFSET_S, PULSE_BPM_RANGE, Param, Preset, SongClip, TextAnim};
+use lyricom::project::{
+    CamMove, Effects, Hit, LineFx, LineTransition, MAX_OFFSET_S, PULSE_BPM_RANGE, Param, Preset, SongClip, TextAnim, Transition,
+};
 use lyricom::render::{Scene, Stepper, Surface};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -69,6 +71,27 @@ fn text_anim_combo(ui: &mut Ui, id: &str, anim: &mut Option<TextAnim>, default: 
         }
     });
     changed
+}
+
+/// Style and length of a line transition. Returns (changed, a discrete choice was made).
+fn transition_rows(ui: &mut Ui, id: &str, tr: &mut Transition) -> (bool, bool) {
+    let before = *tr;
+    let mut discrete = false;
+    row(ui, "Style", |ui| {
+        egui::ComboBox::from_id_salt(id).width(ui.available_width()).selected_text(tr.kind.label()).show_ui(ui, |ui| {
+            for k in LineTransition::ALL {
+                discrete |= ui.selectable_value(&mut tr.kind, k, k.label()).changed();
+            }
+        });
+    });
+    let (lo, hi) = Transition::SECS_RANGE;
+    ui.add_enabled_ui(tr.kind != LineTransition::None, |ui| {
+        row(ui, "Duration", |ui| {
+            ui.spacing_mut().slider_width = (ui.available_width() - 72.0).max(40.0);
+            ui.add(egui::Slider::new(&mut tr.secs, lo..=hi).fixed_decimals(2).suffix(" s").clamping(egui::SliderClamping::Edits))
+        });
+    });
+    (*tr != before, discrete)
 }
 
 fn full_width(ui: &mut Ui, b: egui::Button) -> egui::Response {
@@ -972,13 +995,16 @@ impl State {
                 ui.painter().rect_filled(img_rect, 3.0, Color32::BLACK);
             }
         }
-        let click = ui.interact(img_rect, ui.scope_id().with("viewer_click"), Sense::click());
+        let click = ui.interact(img_rect, ui.scope_id().with("viewer_click"), Sense::click_and_drag());
+        let used = self.layer_gizmo(ui, img_rect, &click);
         if click.double_clicked() {
             *fullscreen = !*fullscreen;
-        } else if click.clicked() {
+        } else if click.clicked() && !used {
             self.toggle_play();
         }
-        click.on_hover_text("Click to play / pause, double-click for full screen");
+        if self.layer_drag.is_none() {
+            click.on_hover_text("Click a layer to select it, drag to move it (Shift snaps). Click empty space to play / pause, double-click for full screen");
+        }
 
         let (start, end) = self.editor_span();
         let now = self.now_t();
@@ -1061,6 +1087,7 @@ impl State {
             MediaClip::Photo(i) => *i < self.project.photos.len(),
             MediaClip::Layer(_) => false,
         });
+        let layer = self.sel_layer.filter(|&i| i < self.project.layers.len());
         let context = if key.is_some() {
             Some("Keyframe")
         } else if line.is_some() {
@@ -1069,7 +1096,7 @@ impl State {
             match media {
                 Some(MediaClip::Audio) => Some("Audio"),
                 Some(MediaClip::Photo(_)) => Some("Photo"),
-                Some(MediaClip::Layer(_)) | None => None,
+                Some(MediaClip::Layer(_)) | None => layer.map(|_| "Layer"),
             }
         };
         header(ui, |ui| match context {
@@ -1081,6 +1108,7 @@ impl State {
                         self.sel_key = None;
                         self.sel_line = None;
                         self.sel_media = None;
+                        self.sel_layer = None;
                         self.key_drag = None;
                     }
                 });
@@ -1100,6 +1128,8 @@ impl State {
                 self.line_properties(ui, i);
             } else if let Some(m) = media {
                 self.media_properties(ui, m);
+            } else if let Some(i) = layer {
+                self.layer_properties(ui, i);
             } else {
                 match tab {
                     Tab::Look => self.project_look(ui),
@@ -1146,6 +1176,11 @@ impl State {
         c |= switch(ui, "Intro card (now playing)", &mut l.intro);
         c |= switch(ui, "Outro card (title and handle)", &mut l.outro);
         self.discrete |= c;
+        ui.add_space(12.0);
+        caption(ui, "LINE TRANSITION");
+        let (_, discrete) = transition_rows(ui, "look_transition", &mut self.project.look.transition);
+        self.discrete |= discrete;
+        hint(ui, "How the earlier lines make way when a new line starts. A line can override it in its Line tab.");
         ui.add_space(12.0);
         caption(ui, "WATERMARK");
         text_row(ui, "Handle", &mut self.project.look.watermark, "@yourname");
@@ -1194,8 +1229,9 @@ impl State {
         ui.add_space(10.0);
         caption(ui, "EASING INTO THE NEXT KEY");
         let ease = &mut self.project.keys[ti].keys[ki].ease;
-        if crate::layers::ease_selector(ui, "key_ease", ease) {
-            self.discrete = true;
+        // no discrete step: a handle drag becomes one undo step when the button is released
+        if crate::ease_graph::ease_editor(ui, "key_ease", ease) {
+            self.preview.dirty = true;
         }
         ui.add_space(10.0);
         let delete = egui::Button::new(RichText::new("Delete keyframe").color(Color32::from_rgb(0xff, 0x9c, 0x96)))
@@ -1455,6 +1491,18 @@ impl State {
         let project_anim = self.project.fx.text_anim;
         discrete |= row(ui, "Letters", |ui| text_anim_combo(ui, "line_anim", &mut fx.anim, Some(project_anim)));
         hint(ui, "Typing time scales the ms per char on this line: 2\u{00d7} types it twice as slowly.");
+        ui.add_space(6.0);
+        let mut own = fx.transition.is_some();
+        if ui.checkbox(&mut own, "Own transition into this line").changed() {
+            let project = self.project.look.transition;
+            let start = if project.kind == LineTransition::None { Transition { kind: LineTransition::Fade, ..project } } else { project };
+            fx.transition = own.then_some(start);
+            discrete = true;
+        }
+        match &mut fx.transition {
+            Some(tr) => discrete |= transition_rows(ui, "line_transition", tr).1,
+            None => hint(ui, &format!("Uses the project transition ({}).", self.project.look.transition.kind.label())),
+        }
         ui.add_space(6.0);
         if ui.add_enabled(fx != LineFx::default(), egui::Button::new("Clear line FX").min_size(vec2(ui.available_width(), 28.0))).clicked()
         {

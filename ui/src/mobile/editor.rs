@@ -76,7 +76,7 @@ impl Mobile {
                 self.st.finish_tap();
             } else if self.sheet.is_some() {
                 self.sheet = None;
-            } else if self.panel().is_some() {
+            } else if self.panel().is_some() || self.st.sel_layer.is_some() {
                 self.clear_selection();
             } else {
                 self.leave_editor();
@@ -160,7 +160,9 @@ impl Mobile {
                 ui.painter().rect_filled(img, 6.0, Color32::BLACK);
             }
         }
-        if ui.interact(img, Id::unique("preview_tap"), Sense::click()).clicked() {
+        let resp = ui.interact(img, Id::unique("preview_tap"), Sense::click_and_drag());
+        let used = self.preview_layers(ui, img, &resp);
+        if resp.clicked() && !used {
             self.st.toggle_play();
         }
     }
@@ -173,9 +175,11 @@ impl Mobile {
         let slot = |k: usize| Rect::from_center_size(pos2(r.left() + w * (k as f32 + 0.5), r.center().y), Vec2::splat(TOUCH));
         if icon_at(ui, slot(0), id.with(0), Icon::Undo, TEXT, self.st.can_undo()).clicked() {
             self.st.undo();
+            self.layer_touch = None;
         }
         if icon_at(ui, slot(1), id.with(1), Icon::Redo, TEXT, self.st.can_redo()).clicked() {
             self.st.redo();
+            self.layer_touch = None;
         }
         let tap_free = self.st.tap.is_none();
         if icon_at(ui, slot(2), id.with(2), Icon::Prev, TEXT, tap_free).clicked() {

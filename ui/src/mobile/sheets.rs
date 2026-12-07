@@ -13,7 +13,9 @@ use eframe::egui::{self, Align2, Color32, FontId, Id, Rect, RichText, Sense, Sha
 use lyricom::convert::{parse_stamp, strip_stamp};
 use lyricom::cover;
 use lyricom::export::Format;
-use lyricom::project::{self, CamMove, Ease, Effects, Hit, LineFx, MAX_OFFSET_S, PULSE_BPM_RANGE, Param, Preset, SongClip, TextAnim};
+use lyricom::project::{
+    self, CamMove, Ease, Effects, Hit, LineFx, LineTransition, MAX_OFFSET_S, PULSE_BPM_RANGE, Param, Preset, SongClip, TextAnim, Transition,
+};
 use std::sync::atomic::Ordering;
 
 const EMPHASIS: [[u8; 3]; 6] = [[255, 92, 92], [245, 197, 66], [34, 211, 238], [139, 108, 224], [72, 216, 150], [255, 255, 255]];
@@ -55,7 +57,6 @@ impl Mobile {
             ui.add_space(4.0);
             match s {
                 Sheet::Lyrics => self.lyrics_sheet(ui, moved),
-                Sheet::Layers => self.st.panel_layers(ui),
                 Sheet::Project => self.project_sheet(ui),
                 Sheet::Cover => self.cover_sheet(ui),
                 Sheet::Export => self.export_sheet(ui),
@@ -249,6 +250,18 @@ impl Mobile {
             c |= switch_row(ui, "Intro card (now playing)", &mut l.intro);
             c |= switch_row(ui, "Outro card (title, handle)", &mut l.outro);
             self.st.discrete |= c;
+        });
+        group(ui, "Line transition", |ui| {
+            let tr = &mut self.st.project.look.transition;
+            let labels: Vec<&str> = LineTransition::ALL.iter().map(|k| k.label()).collect();
+            if let Some(k) = chips(ui, &labels, LineTransition::ALL.iter().position(|k| *k == tr.kind)) {
+                tr.kind = LineTransition::ALL[k];
+                self.st.discrete = true;
+            }
+            if tr.kind != LineTransition::None {
+                ruler(ui, "Transition time", &mut tr.secs, Transition::SECS_RANGE, &secs, None);
+            }
+            note(ui, "How the earlier lines make way when a new line starts. A line can pick its own in Line FX.");
         });
         group(ui, "Watermark", |ui| {
             field(ui, "Handle", &mut self.st.project.look.watermark, "@yourname");
@@ -615,6 +628,7 @@ impl Mobile {
                     self.st.apply_effects(Effects::default());
                 }
             }
+            Sheet::Layers => self.layers_sheet(ui),
             Sheet::Camera => {
                 self.param(ui, Param::Motion);
                 self.param(ui, Param::Depth);
@@ -729,6 +743,7 @@ impl Mobile {
         }
         let before = self.st.project.lines.get(&i).copied().unwrap_or_default();
         let mut fx = before;
+        let project_tr = self.st.project.look.transition;
         let mut discrete = false;
         group(ui, "Line FX", |ui| {
             caption(ui, "Hit");
@@ -773,6 +788,20 @@ impl Mobile {
             if let Some(k) = chips(ui, &labels, on) {
                 fx.anim = k.checked_sub(1).map(|k| TextAnim::ALL[k]);
                 discrete = true;
+            }
+            caption(ui, "Transition into this line");
+            let project_label = format!("Project ({})", project_tr.kind.label());
+            let labels: Vec<&str> = std::iter::once(project_label.as_str()).chain(LineTransition::ALL.iter().map(|k| k.label())).collect();
+            let on = fx.transition.map_or(Some(0), |t| LineTransition::ALL.iter().position(|k| *k == t.kind).map(|k| k + 1));
+            if let Some(k) = chips(ui, &labels, on) {
+                let secs = fx.transition.map_or(project_tr.secs, |t| t.secs);
+                fx.transition = k.checked_sub(1).map(|k| Transition { kind: LineTransition::ALL[k], secs });
+                discrete = true;
+            }
+            if let Some(tr) = &mut fx.transition
+                && tr.kind != LineTransition::None
+            {
+                ruler(ui, "Transition time", &mut tr.secs, Transition::SECS_RANGE, &secs, None);
             }
             ui.add_space(8.0);
             if big_button(ui, None, "Clear line FX", Tone::Secondary, fx != LineFx::default()).clicked() {

@@ -385,7 +385,7 @@ impl App {
         body(&mut cui, ("library", tab), |ui| match tab {
             Tab::Media => self.st.panel_media(ui),
             Tab::Text => self.st.panel_text(ui),
-            Tab::Layers => self.st.panel_layers(ui),
+            Tab::Layers => self.st.panel_layer_list(ui),
             Tab::Effects => self.st.panel_effects(ui),
             Tab::Camera => self.st.panel_camera(ui),
             _ => self.st.panel_cover(ui),

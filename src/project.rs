@@ -49,7 +49,7 @@ fn clamp64(v: f64, (lo, hi): (f64, f64), default: f64) -> f64 {
     if v.is_nan() { default } else { v.clamp(lo, hi) }
 }
 
-fn clamp32(v: f32, (lo, hi): (f32, f32), default: f32) -> f32 {
+pub(crate) fn clamp32(v: f32, (lo, hi): (f32, f32), default: f32) -> f32 {
     if v.is_nan() { default } else { v.clamp(lo, hi) }
 }
 
@@ -450,7 +450,7 @@ impl Param {
 }
 
 /// How a key blends into the next one.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Debug, Default, Serialize, Deserialize)]
 pub enum Ease {
     #[default]
     Linear,
@@ -463,11 +463,71 @@ pub enum Ease {
     Bezier,
     Bounce,
     Elastic,
+    /// CSS-style `cubic-bezier(x1, y1, x2, y2)`: x in 0..1, y in `CUSTOM_Y` (outside 0..1 overshoots).
+    Custom(f32, f32, f32, f32),
+}
+
+/// The control points of the `Bezier` preset; also where a new custom curve starts.
+const BEZIER_HANDLES: [f32; 4] = [0.42, 0.0, 0.58, 1.0];
+
+/// Point `t` of the 1D cubic Bézier from 0 to 1 with inner control values `a` and `b`.
+fn cubic(a: f32, b: f32, t: f32) -> f32 {
+    let s = 1.0 - t;
+    3.0 * s * s * t * a + 3.0 * s * t * t * b + t * t * t
+}
+
+/// Its slope.
+fn cubic_slope(a: f32, b: f32, t: f32) -> f32 {
+    let s = 1.0 - t;
+    3.0 * s * s * a + 6.0 * s * t * (b - a) + 3.0 * t * t * (1.0 - b)
+}
+
+/// `cubic-bezier(x1, y1, x2, y2)` at progress `u`: finds t with x(t) = u (Newton, then bisection when the
+/// slope is too flat or Newton leaves 0..1), then returns y(t).
+fn custom_bezier(x1: f32, y1: f32, x2: f32, y2: f32, u: f32) -> f32 {
+    let mut t = u;
+    let mut solved = false;
+    for _ in 0..8 {
+        let err = cubic(x1, x2, t) - u;
+        if err.abs() < 1e-6 {
+            solved = true;
+            break;
+        }
+        let d = cubic_slope(x1, x2, t);
+        if d.abs() < 1e-6 {
+            break;
+        }
+        t -= err / d;
+        if !(0.0..=1.0).contains(&t) {
+            break;
+        }
+    }
+    if !solved {
+        // x(t) is monotonic for x1, x2 in 0..1, so bisection always converges
+        let (mut lo, mut hi) = (0.0f32, 1.0f32);
+        t = u;
+        for _ in 0..40 {
+            let x = cubic(x1, x2, t);
+            if (x - u).abs() < 1e-6 {
+                break;
+            }
+            if x < u {
+                lo = t;
+            } else {
+                hi = t;
+            }
+            t = (lo + hi) * 0.5;
+        }
+    }
+    cubic(y1, y2, t)
 }
 
 impl Ease {
+    /// The presets; `Custom` is made from them in the curve editor.
     pub const ALL: [Self; 8] =
         [Self::Linear, Self::Ease, Self::Hold, Self::EaseIn, Self::EaseOut, Self::Bezier, Self::Bounce, Self::Elastic];
+    /// Allowed y of custom control points.
+    pub const CUSTOM_Y: (f32, f32) = (-1.0, 2.0);
 
     pub fn label(self) -> &'static str {
         match self {
@@ -479,6 +539,47 @@ impl Ease {
             Ease::Bezier => "Bézier",
             Ease::Bounce => "Bounce",
             Ease::Elastic => "Elastic",
+            Ease::Custom(..) => "Custom",
+        }
+    }
+
+    /// Control points `[x1, y1, x2, y2]` of this curve, exact for the cubic presets; the others (Hold, Bounce,
+    /// Elastic) get the Bézier preset's, as a starting point for editing.
+    pub fn handles(self) -> [f32; 4] {
+        const THIRD: f32 = 1.0 / 3.0;
+        match self {
+            Ease::Linear => [THIRD, THIRD, 2.0 * THIRD, 2.0 * THIRD],
+            Ease::Ease => [THIRD, 0.0, 2.0 * THIRD, 1.0],
+            Ease::EaseIn => [THIRD, 0.0, 2.0 * THIRD, 0.0],
+            Ease::EaseOut => [THIRD, 1.0, 2.0 * THIRD, 1.0],
+            Ease::Custom(x1, y1, x2, y2) => [x1, y1, x2, y2],
+            Ease::Hold | Ease::Bezier | Ease::Bounce | Ease::Elastic => BEZIER_HANDLES,
+        }
+    }
+
+    /// A custom curve from control points, clamped into range (NaN takes the Bézier preset's value).
+    pub fn custom([x1, y1, x2, y2]: [f32; 4]) -> Ease {
+        let x = |v: f32, d: f32| clamp32(v, (0.0, 1.0), d);
+        let y = |v: f32, d: f32| clamp32(v, Ease::CUSTOM_Y, d);
+        let [dx1, dy1, dx2, dy2] = BEZIER_HANDLES;
+        Ease::Custom(x(x1, dx1), y(y1, dy1), x(x2, dx2), y(y2, dy2))
+    }
+
+    pub fn is_valid(self) -> bool {
+        match self {
+            Ease::Custom(x1, y1, x2, y2) => {
+                let (lo, hi) = Ease::CUSTOM_Y;
+                [x1, x2].iter().all(|v| (0.0..=1.0).contains(v)) && [y1, y2].iter().all(|v| (lo..=hi).contains(v))
+            }
+            _ => true,
+        }
+    }
+
+    /// This ease with custom control points clamped into range.
+    pub fn sanitized(self) -> Ease {
+        match self {
+            Ease::Custom(x1, y1, x2, y2) => Ease::custom([x1, y1, x2, y2]),
+            e => e,
         }
     }
 
@@ -520,8 +621,55 @@ impl Ease {
                 7.5625 * t * t + base
             }
             Ease::Elastic => 1.0 + 2.0f32.powf(-10.0 * u) * ((u * 10.0 - 0.75) * std::f32::consts::TAU / 3.0).sin(),
+            Ease::Custom(x1, y1, x2, y2) => custom_bezier(x1.clamp(0.0, 1.0), y1, x2.clamp(0.0, 1.0), y2, u),
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn custom_bezier_solves_x_and_overshoots() {
+    let curves = [[0.42, 0.0, 0.58, 1.0], [0.0, 0.0, 1.0, 1.0], [0.9, 0.0, 0.1, 1.0], [0.3, -0.6, 0.7, 1.8], [0.0, 1.0, 0.0, 1.0]];
+    for c in curves {
+        let e = Ease::custom(c);
+        assert_eq!(e.sample(0.0), 0.0);
+        assert_eq!(e.sample(1.0), 1.0);
+        // the solved t keeps x monotonic: x(t(u)) == u everywhere
+        let [x1, _, x2, _] = c;
+        let mut prev = -1.0;
+        for i in 1..100 {
+            let u = i as f32 / 100.0;
+            let v = e.sample(u);
+            assert!(v.is_finite(), "{c:?} at {u}");
+            let x = |t: f32| cubic(x1, x2, t);
+            // recover t by bisection and compare
+            let (mut lo, mut hi) = (0.0f32, 1.0f32);
+            for _ in 0..60 {
+                let m = (lo + hi) * 0.5;
+                if x(m) < u { lo = m } else { hi = m }
+            }
+            assert!((cubic(c[1], c[3], lo) - v).abs() < 2e-3, "{c:?} at {u}");
+            assert!(lo >= prev);
+            prev = lo;
+        }
+    }
+    // a flat spot in x(t) still solves to a finite, in-range value
+    let flat = Ease::custom([1.0, 0.0, 0.0, 1.0]);
+    assert!((1..100).map(|i| flat.sample(i as f32 / 100.0)).all(|v| (0.0..=1.0).contains(&v)));
+    // identity handles are linear; the presets with exact handles match their curves
+    assert!((Ease::custom([0.0, 0.0, 1.0, 1.0]).sample(0.3) - 0.3).abs() < 0.03);
+    for e in [Ease::Linear, Ease::Ease, Ease::EaseIn, Ease::EaseOut] {
+        for u in [0.1, 0.35, 0.8] {
+            assert!((Ease::custom(e.handles()).sample(u) - e.sample(u)).abs() < 1e-3, "{e:?}");
+        }
+    }
+    let over = Ease::custom([0.3, -0.6, 0.7, 1.8]);
+    assert!((1..100).any(|i| over.sample(i as f32 / 100.0) > 1.05));
+    assert!((1..100).any(|i| over.sample(i as f32 / 100.0) < -0.05));
+    // clamping
+    assert_eq!(Ease::custom([f32::NAN, 5.0, -1.0, -9.0]), Ease::Custom(0.42, 2.0, 0.0, -1.0));
+    assert!(!Ease::Custom(1.5, 0.0, 0.5, 1.0).is_valid());
+    assert!(Ease::Custom(1.5, 0.0, 0.5, 1.0).sanitized().is_valid());
 }
 
 #[cfg(test)]
@@ -548,6 +696,35 @@ pub struct Key {
     pub ease: Ease,
 }
 
+/// Value of sorted `keys` at `t`, clamped to `lo..=hi`; holds the first value before the first key and the
+/// last after the last. None without keys.
+pub(crate) fn eval_keys(keys: &[Key], t: f64, (lo, hi): (f32, f32)) -> Option<f32> {
+    let first = keys.first()?;
+    let i = keys.partition_point(|k| k.t <= t);
+    if i == 0 {
+        return Some(first.v);
+    }
+    let a = keys[i - 1];
+    let Some(b) = keys.get(i) else { return Some(a.v) };
+    let span = b.t - a.t;
+    if span <= 0.0 {
+        return Some(b.v);
+    }
+    let u = ((t - a.t) / span) as f32;
+    Some((a.v + (b.v - a.v) * a.ease.sample(u)).clamp(lo, hi))
+}
+
+/// Adds a key to sorted `keys`, or updates the value of one closer than `eps` to `t`. Returns its index.
+pub(crate) fn upsert_key(keys: &mut Vec<Key>, t: f64, v: f32, eps: f64) -> usize {
+    if let Some(i) = keys.iter().position(|k| (k.t - t).abs() < eps) {
+        keys[i].v = v;
+        return i;
+    }
+    let i = keys.partition_point(|k| k.t <= t);
+    keys.insert(i, Key { t, v, ease: Ease::default() });
+    i
+}
+
 /// Keys for one parameter, kept sorted by time.
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct Track {
@@ -563,31 +740,12 @@ impl Track {
 
     /// Value at `t`; holds the first value before the first key and the last after the last.
     pub fn eval(&self, t: f64) -> Option<f32> {
-        let first = self.keys.first()?;
-        let i = self.keys.partition_point(|k| k.t <= t);
-        if i == 0 {
-            return Some(first.v);
-        }
-        let a = self.keys[i - 1];
-        let Some(b) = self.keys.get(i) else { return Some(a.v) };
-        let span = b.t - a.t;
-        if span <= 0.0 {
-            return Some(b.v);
-        }
-        let u = ((t - a.t) / span) as f32;
-        let (lo, hi) = self.param.range();
-        Some((a.v + (b.v - a.v) * a.ease.sample(u)).clamp(lo, hi))
+        eval_keys(&self.keys, t, self.param.range())
     }
 
     /// Adds a key, or updates the value of one within 1 ms of `t`. Returns its index.
     pub fn set_key(&mut self, t: f64, v: f32) -> usize {
-        if let Some(i) = self.keys.iter().position(|k| (k.t - t).abs() < 1.0) {
-            self.keys[i].v = v;
-            return i;
-        }
-        let i = self.keys.partition_point(|k| k.t <= t);
-        self.keys.insert(i, Key { t, v, ease: Ease::default() });
-        i
+        upsert_key(&mut self.keys, t, v, 1.0)
     }
 
     pub fn remove_key(&mut self, i: usize) -> Option<Key> {
@@ -656,6 +814,59 @@ impl CamMove {
     }
 }
 
+/// How the earlier lines make way when a new lyric line becomes the current one.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub enum LineTransition {
+    #[default]
+    None,
+    /// The earlier lines dim smoothly and the new line fades in.
+    Fade,
+    /// The earlier lines lift away and the new line rises into place.
+    Slide,
+    /// The earlier lines shrink back and the new line zooms down into place.
+    Zoom,
+    /// The earlier lines blur out of focus and back while the new line fades in.
+    Blur,
+}
+
+impl LineTransition {
+    pub const ALL: [LineTransition; 5] =
+        [LineTransition::None, LineTransition::Fade, LineTransition::Slide, LineTransition::Zoom, LineTransition::Blur];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            LineTransition::None => "None",
+            LineTransition::Fade => "Fade",
+            LineTransition::Slide => "Slide",
+            LineTransition::Zoom => "Zoom",
+            LineTransition::Blur => "Blur",
+        }
+    }
+}
+
+/// A line transition and how long it runs.
+#[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Transition {
+    pub kind: LineTransition,
+    /// Seconds, in `Transition::SECS_RANGE`.
+    pub secs: f32,
+}
+
+impl Default for Transition {
+    fn default() -> Self {
+        Transition { kind: LineTransition::None, secs: 0.4 }
+    }
+}
+
+impl Transition {
+    pub const SECS_RANGE: (f32, f32) = (0.1, 1.5);
+
+    fn sanitized(self) -> Transition {
+        Transition { secs: clamp32(self.secs, Transition::SECS_RANGE, Transition::default().secs), ..self }
+    }
+}
+
 /// Overrides for one code line.
 #[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -668,11 +879,14 @@ pub struct LineFx {
     pub camera: CamMove,
     /// Text animator for this line; None uses the project's `Effects::text_anim`.
     pub anim: Option<TextAnim>,
+    /// Transition into this line; None uses the project's `Look::transition`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transition: Option<Transition>,
 }
 
 impl Default for LineFx {
     fn default() -> Self {
-        LineFx { hit: Hit::None, color: None, speed: 1.0, camera: CamMove::Auto, anim: None }
+        LineFx { hit: Hit::None, color: None, speed: 1.0, camera: CamMove::Auto, anim: None, transition: None }
     }
 }
 
@@ -1092,6 +1306,9 @@ impl Project {
                     return Err(format!("{} keyframe time must be a finite number >= 0 (got {})", tr.param.label(), k.t));
                 }
                 in_range32(&format!("{} keyframe value", tr.param.label()), k.v, tr.param.range())?;
+                if !k.ease.is_valid() {
+                    return Err(format!("{} keyframe has custom easing handles out of range", tr.param.label()));
+                }
             }
             if !tr.keys.is_sorted_by(|a, b| a.t <= b.t) {
                 return Err(format!("{} keyframes must be sorted by time", tr.param.label()));
@@ -1102,7 +1319,11 @@ impl Project {
         }
         for (i, l) in &self.lines {
             in_range32(&format!("lines.{i}.speed"), l.speed, LINE_SPEED_RANGE)?;
+            if let Some(tr) = l.transition {
+                in_range32(&format!("lines.{i}.transition.secs"), tr.secs, Transition::SECS_RANGE)?;
+            }
         }
+        in_range32("look.transition.secs", self.look.transition.secs, Transition::SECS_RANGE)?;
         if self.cover.line > MAX_LINES {
             return Err(format!("cover.line must be at most {MAX_LINES}"));
         }
@@ -1152,12 +1373,18 @@ impl Project {
             for k in &mut tr.keys {
                 k.t = k.t.max(0.0);
                 k.v = clamp32(k.v, tr.param.range(), tr.param.range().0);
+                k.ease = k.ease.sanitized();
             }
             tr.keys.sort_by(|a, b| a.t.total_cmp(&b.t));
         }
         let _ = self.lines.split_off(&MAX_LINES);
         for l in self.lines.values_mut() {
             l.speed = clamp32(l.speed, LINE_SPEED_RANGE, 1.0);
+            l.transition = l.transition.map(Transition::sanitized);
+        }
+        self.look.transition = self.look.transition.sanitized();
+        for layer in &mut self.layers {
+            layer.sanitize();
         }
         self.cover.line = self.cover.line.min(MAX_LINES);
         self.audio.sanitize();
@@ -1236,7 +1463,14 @@ mod tests {
         p.keys.push(track(&[(1000.0, 0.2, Ease::Ease), (3000.0, 1.1, Ease::Hold)]));
         p.lines.insert(
             3,
-            LineFx { hit: Hit::Flash, color: Some([255, 80, 80]), speed: 1.5, camera: CamMove::Orbit, anim: Some(TextAnim::Wave) },
+            LineFx {
+                hit: Hit::Flash,
+                color: Some([255, 80, 80]),
+                speed: 1.5,
+                camera: CamMove::Orbit,
+                anim: Some(TextAnim::Wave),
+                transition: Some(Transition { kind: LineTransition::Zoom, secs: 0.8 }),
+            },
         );
         p.fx.text_anim = TextAnim::Scramble;
         p.fx.pulse_beats = false;
@@ -1552,5 +1786,44 @@ mod tests {
         p.lines.insert(1, LineFx { speed: 2.0, ..LineFx::default() });
         let slow = line_time(&p.timeline());
         assert!(slow > normal * 1.5, "{slow} vs {normal}");
+    }
+
+    #[test]
+    fn old_projects_load_with_new_fields_defaulted() {
+        let json = r#"{"version":1,"src":"one\ntwo","look":{"title":"T"},
+            "lines":{"1":{"hit":"Flash","speed":1.5}},
+            "keys":[{"param":"Glow","keys":[{"t":0.0,"v":0.5,"ease":"Bezier"}]}],
+            "layers":[{"content":"Rectangle","start_s":0.0,"end_s":2.0,"enter":"Slide","exit":"Fade","ease":"Bounce"}]}"#;
+        let p = Project::from_json(json).unwrap();
+        p.validate().unwrap();
+        assert_eq!(p.look.transition, Transition::default());
+        assert_eq!(p.lines[&1].transition, None);
+        assert_eq!(p.keys[0].keys[0].ease, Ease::Bezier);
+        let l = &p.layers[0];
+        assert_eq!((l.enter, l.rotation, l.keys.len(), l.ease), (crate::overlay::Motion::SlideUp, 0.0, 0, Ease::Bounce));
+        // and the new fields round-trip
+        let mut q = p.clone();
+        q.look.transition = Transition { kind: LineTransition::Blur, secs: 1.2 };
+        q.keys[0].keys[0].ease = Ease::Custom(0.1, -0.5, 0.9, 1.5);
+        q.layers[0].rotation = -45.0;
+        q.layers[0].set_key(crate::overlay::LayerParam::Opacity, 0.5, 0.25);
+        let back = Project::from_json(&serde_json::to_string(&q).unwrap()).unwrap();
+        assert_eq!(back, q);
+    }
+
+    #[test]
+    fn sanitize_clamps_transitions_eases_and_layers() {
+        let mut p = Project::default();
+        p.look.transition.secs = 9.0;
+        p.lines.insert(0, LineFx { transition: Some(Transition { kind: LineTransition::Slide, secs: f32::NAN }), ..LineFx::default() });
+        p.keys.push(track(&[(0.0, 0.5, Ease::Custom(2.0, -7.0, f32::NAN, 0.5))]));
+        p.layers.push(Layer { rotation: f32::NAN, ease: Ease::Custom(0.5, 3.0, 0.5, 1.0), ..Layer::default() });
+        assert!(p.validate().is_err());
+        p.sanitize();
+        p.validate().unwrap();
+        assert_eq!(p.look.transition.secs, Transition::SECS_RANGE.1);
+        assert_eq!(p.lines[&0].transition, Some(Transition { kind: LineTransition::Slide, secs: Transition::default().secs }));
+        assert_eq!(p.keys[0].keys[0].ease, Ease::Custom(1.0, -1.0, 0.58, 0.5));
+        assert_eq!((p.layers.len(), p.layers[0].rotation, p.layers[0].ease), (1, 0.0, Ease::Custom(0.5, 2.0, 0.5, 1.0)));
     }
 }

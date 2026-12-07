@@ -1,6 +1,6 @@
 use crate::convert::INDENT;
 use crate::overlay::{Content, Layer};
-use crate::project::{CamMove, Effects, Hit, LineFx, TextAnim};
+use crate::project::{CamMove, Effects, Hit, LineFx, LineTransition, TextAnim, Transition};
 use crate::timeline::{Diag, Kind, Rgb, Timeline, color};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -76,11 +76,14 @@ pub struct Look {
     pub outro: bool,
     /// 0..1, how strongly the memory photos show through.
     pub photo_strength: f32,
+    /// How the earlier lines make way for each new line; a line's `LineFx::transition` overrides it.
+    pub transition: Transition,
 }
 
 impl Default for Look {
     fn default() -> Self {
         Look {
+            transition: Transition::default(),
             watermark: String::new(),
             file_name: "lyrics.js".into(),
             title: String::new(),
@@ -230,6 +233,19 @@ impl Scene<'_> {
 
     fn anim_of(&self, line: usize) -> TextAnim {
         self.lines.get(&line).and_then(|l| l.anim).unwrap_or(self.fx.text_anim)
+    }
+
+    /// The transition into `cur_line` and how far it has run (0..1) at `t`, while it runs. It starts when the
+    /// line becomes the current one; the first line has nothing to move away from.
+    fn transition(&self, t: f64, cur_line: usize) -> Option<(LineTransition, f32)> {
+        let tr = self.lines.get(&cur_line).and_then(|l| l.transition).unwrap_or(self.look.transition);
+        if tr.kind == LineTransition::None || cur_line == 0 {
+            return None;
+        }
+        let first = self.tl.line_of.partition_point(|&l| l < cur_line);
+        let since = *self.tl.times.get(first.checked_sub(1)?)?;
+        let u = (t - since) / (f64::from(tr.secs.max(0.01)) * 1000.0);
+        (0.0..1.0).contains(&u).then_some((tr.kind, u as f32))
     }
 }
 
@@ -957,6 +973,61 @@ pub(crate) fn draw_chars(
     }
 }
 
+/// Glyph scale of a text layer `width` output pixels wide.
+fn text_scale(font: &Font, text: &str, width: f32) -> f32 {
+    let max_cols = text.lines().map(|line| line.chars().count()).max().unwrap_or(1).max(1);
+    (width / (font.cw * max_cols as f32)).min(2.5)
+}
+
+/// A layer's box at one moment, in output pixels at scale 1 (1080 x 1920): centre, size and rotation
+/// (degrees, clockwise, about the centre).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LayerBox {
+    pub cx: f32,
+    pub cy: f32,
+    pub w: f32,
+    pub h: f32,
+    pub rotation: f32,
+}
+
+impl LayerBox {
+    /// True when output point (x, y) is inside the rotated box.
+    pub fn contains(&self, x: f32, y: f32) -> bool {
+        let (s, c) = self.rotation.to_radians().sin_cos();
+        let (dx, dy) = (x - self.cx, y - self.cy);
+        let (lx, ly) = (dx * c + dy * s, -dx * s + dy * c);
+        lx.abs() <= self.w * 0.5 && ly.abs() <= self.h * 0.5
+    }
+
+    /// The corners, clockwise from the top left, rotated.
+    pub fn corners(&self) -> [(f32, f32); 4] {
+        let (s, c) = self.rotation.to_radians().sin_cos();
+        let (hw, hh) = (self.w * 0.5, self.h * 0.5);
+        [(-hw, -hh), (hw, -hh), (hw, hh), (-hw, hh)].map(|(x, y)| (self.cx + x * c - y * s, self.cy + x * s + y * c))
+    }
+}
+
+/// Where `layer` draws at video second `second` (None while it is hidden or outside its time). Photos are
+/// looked up in `media`; a missing one gets a square.
+pub fn layer_box(font: &Font, media: &Media, layer: &Layer, second: f64) -> Option<LayerBox> {
+    let pose = layer.pose(second)?;
+    let (cx, cy, w) = (pose.x * W, pose.y * H, pose.size * W);
+    let (w, h) = match &layer.content {
+        Content::Text(text) => {
+            let size = text_scale(font, text, w);
+            let cols = text.lines().map(|line| line.chars().count()).max().unwrap_or(1).max(1);
+            let rows = text.lines().count().max(1);
+            (cols as f32 * font.cw * size, ((rows - 1) as f32 * 1.1 + 1.0) * FS * size)
+        }
+        Content::Photo(index) => {
+            let photo = media.photo_indices.iter().position(|i| i == index).and_then(|i| media.photos.get(i));
+            (w, photo.map_or(w, |p| p.height() as f32 * w / p.width() as f32))
+        }
+        _ => (w, w),
+    };
+    Some(LayerBox { cx, cy, w, h, rotation: pose.rotation })
+}
+
 fn layer_shape(shape: &Content, x: f32, y: f32, radius: f32) -> Option<Path> {
     let bounds = Rect::from_xywh(x - radius, y - radius, radius * 2.0, radius * 2.0)?;
     match shape {
@@ -1252,19 +1323,31 @@ impl Surface {
             }
         }
 
+        // the transition into the current line: (kind, eased progress, a bump that is 0 at both ends)
+        let trans = scene.transition(p.t, p.cur_line).map(|(kind, u)| (kind, u * u * (3.0 - 2.0 * u), (std::f32::consts::PI * u).sin()));
+        let about = |k: f32| Transform::from_translate(gut, p.caret_y).pre_scale(k, k).pre_translate(-gut, -p.caret_y);
+        let (old_view, new_view, new_alpha) = match trans {
+            Some((LineTransition::Slide, e, bump)) => (
+                view.with_pre(Transform::from_translate(0.0, -LH * 0.5 * bump)),
+                view.with_pre(Transform::from_translate(0.0, LH * 0.6 * (1.0 - e))),
+                e,
+            ),
+            Some((LineTransition::Zoom, e, bump)) => {
+                (view.with_pre(about(1.0 - 0.12 * bump)), view.with_pre(about(1.0 + 0.6 * (1.0 - e))), e)
+            }
+            Some((_, e, _)) => (view, view, e),
+            None => (view, view, 1.0),
+        };
+        let old_alpha = |i: usize| match trans {
+            // dim the earlier lines gradually instead of in one step
+            Some((LineTransition::Fade, e, _)) => {
+                let before = line_alpha(i, p.cur_line - 1, c.fin);
+                before + (line_alpha(i, p.cur_line, c.fin) - before) * e
+            }
+            _ => line_alpha(i, p.cur_line, c.fin),
+        };
         for i in 0..p.cur_line {
-            draw_line(
-                &mut self.scene,
-                font,
-                tl,
-                i,
-                p.shown,
-                line_alpha(i, p.cur_line, c.fin),
-                false,
-                scene.line_color(i),
-                &view,
-                (scene.anim_of(i), p.t),
-            );
+            draw_line(&mut self.scene, font, tl, i, p.shown, old_alpha(i), false, scene.line_color(i), &old_view, (scene.anim_of(i), p.t));
         }
 
         if let Some((line, env)) = p.echo {
@@ -1294,6 +1377,14 @@ impl Surface {
             }
         }
 
+        if let Some((LineTransition::Blur, _, bump)) = trans {
+            let r = (12.0 * s * bump).round() as usize;
+            if r >= 1 {
+                let (w, h) = (self.scene.width() as usize, self.scene.height() as usize);
+                box_blur(&mut self.scene, r, (0, 0, w, h), &mut self.row);
+            }
+        }
+
         let caret = (p.caret_x + 4.0, p.caret_y - FS * 0.55, cw * 0.55, FS * 1.1);
         let cur_color = scene.line_color(p.cur_line);
         let cur_anim = (scene.anim_of(p.cur_line), p.t);
@@ -1304,7 +1395,7 @@ impl Surface {
             self.glow.fill(Color::TRANSPARENT);
             let gview = view.scaled(0.25);
             if has_line {
-                draw_line(&mut self.glow, font, tl, p.cur_line, p.shown, 1.0, false, cur_color, &gview, cur_anim);
+                draw_line(&mut self.glow, font, tl, p.cur_line, p.shown, new_alpha, false, cur_color, &new_view.scaled(0.25), cur_anim);
             }
             if p.caret_visible {
                 wfill(&mut self.glow, caret.0, caret.1, caret.2, caret.3, color::CARET, 1.0, &gview);
@@ -1340,7 +1431,7 @@ impl Surface {
         }
 
         if has_line {
-            draw_line(&mut self.scene, font, tl, p.cur_line, p.shown, 1.0, c.fin < 0.5, cur_color, &view, cur_anim);
+            draw_line(&mut self.scene, font, tl, p.cur_line, p.shown, new_alpha, c.fin < 0.5, cur_color, &new_view, cur_anim);
         }
 
         if look.errors {
@@ -1417,15 +1508,15 @@ impl Surface {
     fn layers(&mut self, font: &Font, scene: &Scene, t: f64) {
         let video_start = scene.photo_clips.map_or(0.0, |(_, start)| start);
         let second = (t - video_start) / 1000.0;
-        let ts = Transform::from_scale(self.s, self.s);
         for layer in scene.layers {
-            let Some((y, size, alpha)) = layer.pose(second) else { continue };
+            let Some(pose) = layer.pose(second) else { continue };
             let [r, g, b] = layer.color;
-            let (x, y, width) = (layer.x * W, y * H, size * W);
+            let alpha = pose.opacity;
+            let (x, y, width) = (pose.x * W, pose.y * H, pose.size * W);
+            let ts = Transform::from_scale(self.s, self.s).pre_concat(Transform::from_rotate_at(pose.rotation, x, y));
             match &layer.content {
                 Content::Text(text) => {
-                    let max_cols = text.lines().map(|line| line.chars().count()).max().unwrap_or(1).max(1);
-                    let size = (width / (font.cw * max_cols as f32)).min(2.5);
+                    let size = text_scale(font, text, width);
                     let top = y - (text.lines().count().saturating_sub(1)) as f32 * FS * size * 0.55;
                     for (row, line) in text.lines().enumerate() {
                         let chars: Vec<_> = line.chars().collect();
@@ -2796,5 +2887,76 @@ mod tests {
         let out = dir.join("lyricom_fx_transparent.png");
         s.frame.save_png(&out).unwrap();
         println!("{}", out.display());
+    }
+
+    #[test]
+    fn rotated_layers_render_and_are_deterministic() {
+        let (mut font, tl, look) = sample();
+        font.prepare("hi there".chars());
+        let (fx, none) = (Effects::default(), BTreeMap::new());
+        let mut photo = Pixmap::new(40, 30).unwrap();
+        photo.fill(Color::from_rgba8(200, 60, 40, 255));
+        let media = Media { photos: vec![photo], photo_indices: vec![0] };
+        let at = mid_line(&tl, 1);
+        let second = at / 1000.0;
+        let make = |content: Content, rotation: f32| Layer {
+            content,
+            start_s: 0.0,
+            end_s: second + 5.0,
+            y: 0.7,
+            size: 0.4,
+            rotation,
+            ..Layer::default()
+        };
+        for content in [Content::Text("hi there".into()), Content::Photo(0), Content::Rectangle, Content::Star] {
+            let (flat, turned) = ([make(content.clone(), 0.0)], [make(content.clone(), 30.0)]);
+            let scene = Scene { tl: &tl, look: &look, fx: &fx, lines: &none, beats: &[], media: &media, photo_clips: None, layers: &flat };
+            let (mut a, mut b) = (Surface::new(0.5), Surface::new(0.5));
+            render_at(&font, &scene, at, &mut a);
+            let scene = Scene { layers: &turned, ..scene };
+            render_at(&font, &scene, at, &mut b);
+            assert!(a.frame.data() != b.frame.data(), "{content:?}");
+            let first = b.frame.data().to_vec();
+            render_at(&font, &scene, at, &mut b);
+            assert!(first == b.frame.data(), "{content:?} is not deterministic");
+            // the box turns with the layer and stays centred on it
+            let bx = layer_box(&font, &media, &turned[0], second).unwrap();
+            assert_eq!((bx.cx, bx.cy, bx.rotation), (0.5 * W, 0.7 * H, 30.0));
+            assert!(bx.contains(bx.cx, bx.cy) && !bx.contains(bx.cx + bx.w + bx.h, bx.cy));
+        }
+    }
+
+    #[test]
+    fn line_transitions_show_mid_way_and_are_deterministic() {
+        let (font, tl, look) = sample();
+        let (fx, media, none) = (Effects::default(), Media::default(), BTreeMap::new());
+        let line = 2;
+        let since = tl.times[tl.line_of.partition_point(|&l| l < line) - 1];
+        let (mid, after) = (since + 300.0, since + 900.0);
+        let scene = Scene { tl: &tl, look: &look, fx: &fx, lines: &none, beats: &[], media: &media, photo_clips: None, layers: &[] };
+        let (mut plain, mut s) = (Surface::new(0.5), Surface::new(0.5));
+        render_at(&font, &scene, mid, &mut plain);
+        let plain_mid = plain.frame.data().to_vec();
+        render_at(&font, &scene, after, &mut plain);
+        let plain_after = plain.frame.data().to_vec();
+        for kind in [LineTransition::Fade, LineTransition::Slide, LineTransition::Zoom, LineTransition::Blur] {
+            let look = Look { transition: Transition { kind, secs: 0.8 }, ..look.clone() };
+            let scene = Scene { look: &look, ..scene };
+            assert!(scene.transition(mid, line).is_some_and(|(k, u)| k == kind && (u - 0.375).abs() < 1e-4));
+            render_at(&font, &scene, mid, &mut s);
+            let frame = s.frame.data().to_vec();
+            assert!(frame != plain_mid, "{kind:?} shows nothing");
+            render_at(&font, &scene, mid, &mut s);
+            assert!(frame == s.frame.data(), "{kind:?} is not deterministic");
+            render_at(&font, &scene, after, &mut s);
+            assert!(s.frame.data() == plain_after.as_slice(), "{kind:?} is still running");
+            // a line's own transition wins over the project's
+            let off = BTreeMap::from([(
+                line,
+                LineFx { transition: Some(Transition { kind: LineTransition::None, secs: 0.8 }), ..LineFx::default() },
+            )]);
+            render_at(&font, &Scene { lines: &off, ..scene }, mid, &mut s);
+            assert!(s.frame.data() == plain_mid.as_slice(), "{kind:?} override");
+        }
     }
 }

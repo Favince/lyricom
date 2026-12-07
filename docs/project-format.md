@@ -14,7 +14,7 @@ when loading: missing fields take their defaults, so older files keep working. P
 | `speed` | number | Typing speed in ms per character |
 | `pause` | number | Pause after each line (ms) when the lyrics have no times |
 | `cam` | object | `motion` 0..1, `depth` (3D) 0..1, `framed` |
-| `look` | object | `watermark`, `file_name`, `title`, `artist`, `frame`, `suggest`, `errors`, `fade`, `intro`, `outro`, `photo_strength` |
+| `look` | object | `watermark`, `file_name`, `title`, `artist`, `frame`, `suggest`, `errors`, `fade`, `intro`, `outro`, `photo_strength`, `transition` (`{"kind": "None"|"Fade"|"Slide"|"Zoom"|"Blur", "secs": 0.1..1.5}`, how earlier lines make way for each new line) |
 | `fx` | object | `glow`, `bloom`, `grain`, `chroma`, `scanlines`, `vignette`, `light_leak`, `contrast`, `saturation`, `warmth`, `glitch`, `beat_pulse` |
 | `keys` | array | Keyframe tracks, see below |
 | `lines` | object | Per-line settings keyed by code line index (0-based, as a string) |
@@ -39,7 +39,7 @@ rejects them instead.
 | Clip times | 0 .. 86400 s. Audio `out_s` must exceed `in_s`, and a photo `end_s` must exceed `start_s`. |
 | `cam.*`, `look.photo_strength`, `fx.*` and keyframe `v` | The param range: `Glow` 0..1.5, `Contrast` 0.5..1.5, `Saturation` 0..2, `Warmth` -1..1, the rest 0..1 |
 | keyframe `t` | finite and >= 0; keys are sorted by time on load |
-| `lines` keys | below 100000; `lines.*.speed` 0.1 .. 10 |
+| `lines` keys | below 100000; `lines.*.speed` 0.1 .. 10; `look.transition.secs` and `lines.*.transition.secs` 0.1 .. 1.5 |
 | `cover.line` | at most 100000 |
 | `photos` | at most 200 |
 | LRC stamps in `src` | up to 24 h; later stamps are ignored |
@@ -56,18 +56,18 @@ Rendered videos are limited to 30 minutes.
 ```
 
 - `t` is timeline time in ms. With synced lyrics this is song time; without, it starts at 0.
-- `ease` is how the value moves from this key to the next. Values are `Linear`, `Ease`, `Hold`, `EaseIn`, `EaseOut`, `Bezier`, `Bounce` and `Elastic`.
+- `ease` is how the value moves from this key to the next. Values are `Linear`, `Ease`, `Hold`, `EaseIn`, `EaseOut`, `Bezier`, `Bounce` and `Elastic`, or `{"Custom": [x1, y1, x2, y2]}`, a CSS-style cubic-bezier with x in 0..1 and y in -1..2 (out-of-range handles are clamped on load).
 - Params: `Depth`, `Motion`, `Glow`, `Bloom`, `Grain`, `Chroma`, `Scanlines`, `Vignette`, `LightLeak`,
   `Contrast`, `Saturation`, `Warmth`, `Glitch`, `PhotoStrength`, `BeatPulse`.
 
 ## Visual layers
 
-Each layer has `content`, `start_s`, `end_s`, `visible`, normalized `x`, `y`, `size` and `opacity`, and an RGB `color`. Content is `{"Text":"…"}`, `{"Photo":0}` (an index into `photos`), `"Rectangle"`, `"Ellipse"`, `"Star"` or `"Heart"`. The `enter`, `exit` and `repeat` motions accept `None`, `Fade`, `Slide` or `Pop`. In and out use `transition_s` and `ease` from the keyframe easing options above.
+Each layer has `content`, `start_s`, `end_s`, `visible`, normalized `x`, `y`, `size` and `opacity`, and an RGB `color`. Content is `{"Text":"…"}`, `{"Photo":0}` (an index into `photos`), `"Rectangle"`, `"Ellipse"`, `"Star"` or `"Heart"`. The `enter`, `exit` and `repeat` motions accept `None`, `Fade`, `SlideUp` (older files say `Slide`), `SlideDown`, `SlideLeft`, `SlideRight`, `Pop`, `Zoom` or `Spin` (as a loop, a slow continuous turn). In and out use `transition_s` and `ease` from the keyframe easing options above. `rotation` is in degrees (-360..360). Optional `keys` animate a layer: `[{"param": "X"|"Y"|"Size"|"Opacity"|"Rotation", "keys": [{"t": 0.5, "v": 0.3, "ease": "Linear"}]}]`, with `t` in seconds from the layer's `start_s`; motions are added on top of the keyed values.
 
 ## Per-line settings
 
 ```json
-"lines": { "1": { "hit": "Flash", "color": [255, 200, 120], "speed": 1.5, "camera": "CloseUp" } }
+"lines": { "1": { "hit": "Flash", "color": [255, 200, 120], "speed": 1.5, "camera": "CloseUp", "transition": { "kind": "Zoom", "secs": 0.6 } } }
 ```
 
 - `hit`: `None`, `Shake`, `Flash`, `ZoomPunch`, `Glitch` (plays when the line starts).

@@ -6,6 +6,8 @@
 
 #[cfg(feature = "desktop")]
 pub mod desktop;
+mod ease_graph;
+mod gizmo;
 mod history;
 mod layers;
 mod library;
@@ -105,6 +107,8 @@ impl Tab {
 pub struct Args {
     pub open: Option<PathBuf>,
     pub select_line: Option<usize>,
+    /// 1-based layer to select (shows its box on the player and its properties in the inspector).
+    pub select_layer: Option<usize>,
     pub panel: Option<String>,
     pub seek_s: Option<f64>,
 }
@@ -117,6 +121,7 @@ impl Args {
             match arg.as_str() {
                 "--open" => a.open = it.next().map(PathBuf::from),
                 "--select-line" => a.select_line = it.next().and_then(|n| n.parse().ok()),
+                "--select-layer" => a.select_layer = it.next().and_then(|n| n.parse().ok()),
                 "--panel" => a.panel = it.next(),
                 "--seek" => a.seek_s = it.next().and_then(|n| n.parse().ok()),
                 s if !s.starts_with("--") => a.open = Some(PathBuf::from(s)),
@@ -266,6 +271,8 @@ pub struct State {
     /// Selected lyric line (code line index).
     sel_line: Option<usize>,
     sel_layer: Option<usize>,
+    /// A drag on the player moving, scaling or rotating a layer.
+    layer_drag: Option<gizmo::LayerDrag>,
     /// Selected keyframe: (track index, key index).
     sel_key: Option<(usize, usize)>,
     key_drag: Option<(usize, usize)>,
@@ -371,6 +378,7 @@ impl State {
             lyrics_lookup_notice: String::new(),
             sel_line: None,
             sel_layer: None,
+            layer_drag: None,
             sel_key: None,
             key_drag: None,
             lyric_drag: None,
@@ -408,6 +416,9 @@ impl State {
         st.lib_start();
         if let Some(n) = args.select_line {
             st.sel_line = Some(n.saturating_sub(1));
+        }
+        if let Some(n) = args.select_layer {
+            st.sel_layer = Some(n.saturating_sub(1)).filter(|&i| i < st.project.layers.len());
         }
         if let Some(s) = args.seek_s {
             st.seek(s * 1000.0);
@@ -1325,6 +1336,10 @@ impl State {
         if matches!(self.sel_media, Some(timeline::MediaClip::Photo(i)) if i >= self.project.photos.len()) {
             self.sel_media = None;
         }
+        if self.sel_layer.is_some_and(|i| i >= self.project.layers.len()) {
+            self.sel_layer = None;
+            self.layer_drag = None;
+        }
         let bad_key = |s: Option<(usize, usize)>| s.is_some_and(|(t, k)| self.project.keys.get(t).is_none_or(|tr| k >= tr.keys.len()));
         if bad_key(self.sel_key) {
             self.sel_key = None;
@@ -1569,6 +1584,8 @@ impl State {
             if pressed(Modifiers::NONE, Key::Escape) {
                 self.sel_key = None;
                 self.sel_line = None;
+                self.sel_layer = None;
+                self.layer_drag = None;
                 self.lyric_drag = None;
                 self.sel_media = None;
                 self.media_drag = None;
@@ -1591,6 +1608,7 @@ impl State {
             self.key_drag = None;
             self.lyric_drag = None;
             self.media_drag = None;
+            self.layer_drag = None;
             self.status = "Undo".into();
             self.refresh();
         }
@@ -1603,6 +1621,7 @@ impl State {
             self.key_drag = None;
             self.lyric_drag = None;
             self.media_drag = None;
+            self.layer_drag = None;
             self.status = "Redo".into();
             self.refresh();
         }

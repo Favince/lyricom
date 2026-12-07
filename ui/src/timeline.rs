@@ -611,8 +611,14 @@ impl State {
                     }
                     MediaClip::Layer(i) => {
                         let layer = &mut self.project.layers[i];
+                        let left = matches!(drag.trim, Trim::Left);
                         let clip = Self::dragged_interval(PhotoClip { start_s: layer.start_s, end_s: layer.end_s }, drag);
-                        layer.start_s = clip.start_s;
+                        if left {
+                            // a left trim cuts the layer; its keys stay put in video time
+                            layer.set_start(clip.start_s);
+                        } else {
+                            layer.start_s = clip.start_s;
+                        }
                         layer.end_s = clip.end_s;
                         self.discrete = true;
                     }
@@ -687,6 +693,13 @@ impl State {
             FontId::proportional(11.0),
             CARD_TEXT,
         );
+        // the layer's keyframes (any value), riding on the clip
+        let origin = self.project.video_start(&self.tl);
+        let kp = p.with_clip_rect(r.intersect(lane));
+        for k in layer.keys.iter().flat_map(|tr| &tr.keys) {
+            let c = pos2(map.x(origin + (clip.start_s + k.t) * 1000.0), r.bottom() - 6.0);
+            kp.add(Shape::convex_polygon(diamond_pts(c, 4.0), YELLOW, Stroke::new(1.0, INK)));
+        }
         pointer.filter(|pos| r.contains(*pos)).map(|pos| (target, trim_hit(r, pos)))
     }
 
